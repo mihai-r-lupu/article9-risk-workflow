@@ -1,0 +1,16 @@
+# PostgreSQL for trying the service. schema.sql is applied when the volume is first created.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: art9
+      POSTGRES_PASSWORD: art9  # local trial only; the port is bound to this machine
+      POSTGRES_DB: art9
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+      - data:/var/lib/postgresql/data
+
+volumes:
+  data:

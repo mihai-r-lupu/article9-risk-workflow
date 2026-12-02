@@ -1,0 +1,144 @@
+"""What a version says: its content, the fingerprint of that content, and its gaps."""
+
+import hashlib
+import json
+from collections import defaultdict
+from datetime import date, datetime, timezone
+
+from . import db
+
+TEXT_FIELDS = (
+    "intended_purpose", "misuse_note", "interaction_note",
+    "deployer_note", "vulnerable_note", "post_market_note",
+)
+
+
+def plain(value):
+    """A JSON-ready copy that does not depend on the connection's time zone."""
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, dict):
+        return {key: plain(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [plain(item) for item in value]
+    return value
+
+
+def digest(value) -> str:
+    """SHA-256 of one canonical JSON spelling of the value."""
+    text = json.dumps(plain(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def passes(test, value) -> bool:
+    return value >= test["threshold"] if test["comparator"] == ">=" else value <= test["threshold"]
+
+
+def read(cursor, version) -> dict:
+    """Everything the version holds, withdrawn and outside-scope records included."""
+    risks = db.many(cursor, "SELECT * FROM risks WHERE version_id = %s ORDER BY id", version["id"])
+    measures = db.many(
+        cursor,
+        "SELECT m.* FROM measures m JOIN risks r ON r.id = m.risk_id WHERE r.version_id = %s ORDER BY m.id",
+        version["id"],
+    )
+    tests = db.many(
+        cursor,
+        "SELECT t.*, s.metric AS old_metric, s.comparator AS old_comparator, s.threshold AS old_threshold "
+        "FROM tests t JOIN risks r ON r.id = t.risk_id LEFT JOIN tests s ON s.id = t.copied_from_id "
+        "WHERE r.version_id = %s ORDER BY t.id",
+        version["id"],
+    )
+    # Latest run time last; equal run times keep recording order. The last one decides.
+    runs = db.many(
+        cursor,
+        "SELECT u.* FROM runs u JOIN tests t ON t.id = u.test_id JOIN risks r ON r.id = t.risk_id "
+        "WHERE r.version_id = %s ORDER BY u.run_at, u.id",
+        version["id"],
+    )
+
+    runs_of, measures_of, tests_of = defaultdict(list), defaultdict(list), defaultdict(list)
+    for run in runs:
+        runs_of[run.pop("test_id")].append(run)
+    for measure in measures:
+        measures_of[measure.pop("risk_id")].append(measure)
+    for test in tests:
+        old = {name: test.pop(f"old_{name}") for name in ("metric", "comparator", "threshold")}
+        results = [{**run, "passed": passes(test, run["value"])} for run in runs_of[test["id"]]]
+        tests_of[test.pop("risk_id")].append({
+            **test,
+            "previous_pass_mark": old if test["copied_from_id"] else None,
+            "runs": results,
+            "passed": results[-1]["passed"] if results else None,
+        })
+    for risk in risks:
+        del risk["version_id"]
+        risk["measures"], risk["tests"] = measures_of[risk["id"]], tests_of[risk["id"]]
+
+    return plain({
+        "reason": version["reason"],
+        **{name: version[name] for name in TEXT_FIELDS},
+        "text_changed_by": version["text_changed_by"],
+        "risks": risks,
+    })
+
+
+def fingerprint(version, content) -> str:
+    return digest({"system_id": version["system_id"], "number": version["number"], "content": content})
+
+
+def gaps(version_id, content) -> list[dict]:
+    """What is still missing. Completeness only: nothing here judges whether a risk is acceptable."""
+    found = []
+
+    def gap(code, paragraph, message, kind="version", record_id=version_id):
+        record = {"type": kind, "id": record_id}
+        found.append({"code": code, "paragraph": paragraph, "message": message, "record": record})
+
+    def live(records):
+        return [record for record in records if record["withdrawn_reason"] is None]
+
+    risks = [risk for risk in live(content["risks"]) if risk["outside_scope_reason"] is None]
+
+    if not any(risk["source"] == "intended_use" for risk in risks):
+        gap("no_intended_use_risk", "9(2)(a)", "No risk from the intended use is recorded.")
+    if not content["misuse_note"]:
+        gap("misuse_note_empty", "9(2)(b)", "The note on reasonably foreseeable misuse is empty.")
+    if not content["interaction_note"]:
+        gap("interaction_note_empty", "9(4)", "The note on interaction with the other requirements is empty.")
+    if not content["deployer_note"]:
+        gap("deployer_note_empty", "9(5)",
+            "The note on the deployer's knowledge and training and the context of use is empty.")
+    if not content["vulnerable_note"]:
+        gap("vulnerable_groups_note_empty", "9(9)",
+            "The note on persons under 18 and other vulnerable groups is empty.")
+    if content["reason"] in ("post_market_data", "incident") and not content["post_market_note"]:
+        gap("post_market_note_empty", "9(2)(c)",
+            "The note on what the post-market data or the incident showed is empty.")
+    if not any(test["runs"] for risk in risks for test in live(risk["tests"])):
+        gap("no_test_run", "9(6)", "No test of a risk in scope has a result.")
+
+    for risk in risks:
+        about = ("risk", risk["id"])
+        if risk["severity"] is None or risk["likelihood"] is None:
+            gap("risk_not_estimated", "9(2)(b)", "This risk lacks a severity or a likelihood.", *about)
+        measures = live(risk["measures"])
+        if not measures:
+            gap("no_measure", "9(2)(d)", "This risk has no measure.", *about)
+        for measure in measures:
+            if measure["status"] == "planned":
+                gap("measure_planned", "9(5)", "This measure is still planned.", "measure", measure["id"])
+        if risk["residual_severity"] is None or risk["residual_likelihood"] is None or not risk["rationale"]:
+            gap("residual_incomplete", "9(5)",
+                "This risk lacks a residual severity, a residual likelihood or a rationale.", *about)
+        if risk["residual_acceptable"] is not True:
+            gap("residual_not_acceptable", "9(5)", "The residual risk is not marked acceptable.", *about)
+        for test in live(risk["tests"]):
+            if not test["runs"]:
+                gap("test_without_run", "9(8)", "This test has no result.", "test", test["id"])
+            elif not test["passed"]:
+                gap("test_failed", "9(6)", "The latest run of this test does not meet its pass mark.",
+                    "test", test["id"])
+    return found
