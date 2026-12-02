@@ -164,7 +164,7 @@ def test_the_server_computes_pass_or_fail(comparator, value, passed):
     assert add_run(test, value=value)["passed"] is passed
 
 
-def test_a_copied_test_refuses_evidence_from_before_the_source_approval():
+def test_a_copied_test_refuses_a_run_dated_before_the_source_approval():
     """Red if record_run drops the comparison with the source version's approval."""
     draft = approved_system()
     old_run = record(draft.version, "test", draft.test)["runs"][0]["run_at"]

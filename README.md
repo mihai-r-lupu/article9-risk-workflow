@@ -141,8 +141,9 @@ Each rule either quotes the words of Article 9 it serves, or says that it is our
   Our design choice, not required by Article 9.
 - Every run is kept. The one with the latest run time decides; with equal times, the one recorded
   last. Our design choice, not required by Article 9.
-- On a test copied from an approved version, a run must be dated after that approval, so old
-  evidence cannot be typed in again. Our design choice, not required by Article 9.
+- On a test copied from an approved version, a run dated at or before that approval is refused.
+  The date is the one the sender gives; the service cannot check that it is true.
+  Our design choice, not required by Article 9.
 
 ### Records and marks
 
