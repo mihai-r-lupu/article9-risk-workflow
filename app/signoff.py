@@ -4,11 +4,11 @@
 signed-off version, so an approval written straight into the database has to meet them too.
 """
 
-from datetime import timezone
+from datetime import date, datetime, timezone
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
-from . import content, db, models
+from . import content, models
 
 # Deciding on a version is not working on it. Any other event of a version is.
 DECISIONS = ("changes_requested", "version_approved", "version_superseded")
@@ -16,22 +16,24 @@ TEXT = TypeAdapter(models.Required, config=ConfigDict(str_strip_whitespace=True)
 ACCEPTANCES = TypeAdapter(list[models.Acceptance])
 
 
-def worked_on(cursor, version, account_id) -> bool:
-    """Whether this account opened, changed or submitted the version, or last wrote part of it."""
+def is_work(event) -> bool:
+    """Work as the approval rule counts it: an event of a version that is not a decision."""
+    return event["version_id"] is not None and event["action"] not in DECISIONS
+
+
+def worked_on(version, current, events, account_id) -> bool:
+    """Whether this account opened, changed or submitted the version, or last wrote part of it.
+
+    `current` is the version's content, `events` the system's history as `history.events` reads it.
+    """
     # The last author of each text and record, which may date from an earlier version.
-    wrote_text = version["text_changed_by"]
+    wrote_text = current["text_changed_by"]
     if not isinstance(wrote_text, dict) or not all(type(who) is int for who in wrote_text.values()):
         return True  # altered in the database: nobody can be ruled out
-    wrote_record = db.many(
-        cursor,
-        "SELECT changed_by FROM risks WHERE version_id = %s "
-        "UNION SELECT m.changed_by FROM measures m JOIN risks r ON r.id = m.risk_id WHERE r.version_id = %s "
-        "UNION SELECT t.changed_by FROM tests t JOIN risks r ON r.id = t.risk_id WHERE r.version_id = %s",
-        *[version["id"]] * 3,
-    )
-    events = db.many(cursor, "SELECT actor, action FROM events WHERE version_id = %s", version["id"])
-    workers = [event["actor"] for event in events if event["action"] not in DECISIONS]
-    workers += [*wrote_text.values(), *(row["changed_by"] for row in wrote_record)]
+    wrote_record = [record["changed_by"] for risk in current["risks"]
+                    for record in (risk, *risk["measures"], *risk["tests"])]
+    workers = [event["actor"] for event in events if event["version_id"] == version["id"] and is_work(event)]
+    workers += [*wrote_text.values(), *wrote_record]
     return account_id in workers
 
 
@@ -58,21 +60,30 @@ def unmatched(set_aside, acceptances):
     return unknown, [{"kind": kind, "id": record_id} for kind, record_id in listed if (kind, record_id) not in named]
 
 
-def broken_rule(cursor, version, approver) -> str | None:
-    """The first rule a signed-off version does not meet, as the end of "was approved ..."."""
-    current = content.read(cursor, version)
-    if worked_on(cursor, version, approver):
+def stored(value, kind):
+    """A date or time as the history check is given it: as text."""
+    return None if value is None else kind.fromisoformat(value)
+
+
+def broken_rule(version, approver, events, versions) -> str | None:
+    """The first rule a signed-off version does not meet, as the end of "was approved ...".
+
+    The version, the system's events and its versions as `history.load` reads them.
+    """
+    current = version["content"]
+    if worked_on(version, current, events, approver):
         return "by someone who worked on it"
     if content.gaps(version["id"], current):
         return "with gaps"
     if not judged_acceptable(version["overall_residual_judgement"], version["overall_residual_acceptable"]):
         return "without its overall residual risk judged acceptable"
-    if not reviewed_later(version["next_review_date"], version["approved_at"]):
+    if not reviewed_later(stored(version["next_review_date"], date), stored(version["approved_at"], datetime)):
         return "without a later review date"
     try:
         acceptances = ACCEPTANCES.validate_python(version["accepted_set_aside"])
     except ValidationError:
         acceptances = None
-    if acceptances is None or any(unmatched(content.set_aside(cursor, version, current), acceptances)):
+    found = content.put_aside(version, current, content.runs_before(version, versions))
+    if acceptances is None or any(unmatched(found, acceptances)):
         return "without accepting everything set aside"
     return None

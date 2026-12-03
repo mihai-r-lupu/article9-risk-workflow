@@ -17,10 +17,8 @@ LIFE = timedelta(hours=10)  # and this long after sign-in whatever the use
 WINDOW = timedelta(minutes=15)  # how long a failed sign-in counts
 PER_EMAIL, PER_ADDRESS = 5, 20  # failures within the window before an address has to wait
 OPEN = {("POST", "/sign-in"), ("POST", "/accounts/setup")}  # the routes that ask for no token
+SENDING = {("POST", "/monitoring/results"), ("POST", "/monitoring/incidents")}  # a monitoring key's, not a token
 SHOWN = ("id", "email", "name", "admin", "created_by", "created_at", "disabled_by", "disabled_at")
-# What a setup code can still be used for. One definition, asked before and again while using it.
-REDEEMABLE = ("email_key = %s AND setup_code_hash = %s AND setup_code_expires_at > %s "
-              "AND password_hash IS NULL AND disabled_at IS NULL")
 
 router = APIRouter()
 bearer = HTTPBearer(auto_error=False)
@@ -44,24 +42,20 @@ def unauthenticated():
 
 
 def signed_in(request: Request, sent: Sent) -> Account | None:
-    """The one place identity is read. Every route asks it, unless the route is in OPEN.
+    """The one place a person's token is read. Every route asks it, unless the route is in OPEN or
+    SENDING (those take a monitoring key: `monitoring.sending_key`).
 
     Noting the token's use is a transaction of its own: inside a read's snapshot, two requests
-    with one token at the same moment would fail.
+    with one token at the same moment would fail. Who is asking, and so whose rows the request may
+    touch, comes from the token alone.
     """
-    if (request.method, request.scope["route"].path) in OPEN:
+    if (request.method, request.scope["route"].path) in OPEN | SENDING:
         return None
     if sent:
         now = db.now()
         with db.transaction() as cursor:
-            account = db.one(
-                cursor,
-                "UPDATE tokens t SET last_used_at = %s FROM accounts a "
-                "WHERE t.digest = %s AND t.ended_at IS NULL AND t.last_used_at > %s AND t.created_at > %s "
-                "AND a.id = t.account_id AND a.disabled_at IS NULL "
-                "RETURNING a.id, a.name, a.email_key, a.company_id, a.admin, t.digest AS token",
-                now, accounts.digest(sent.credentials), now - IDLE, now - LIFE,
-            )
+            account = db.one(cursor, "SELECT * FROM token_account(%s, %s, %s, %s)",
+                             accounts.digest(sent.credentials), now, now - IDLE, now - LIFE)
         if account:
             return Account(**account)
     raise unauthenticated()
@@ -81,15 +75,15 @@ Admin = Annotated[Account, Depends(admin_only)]
 
 # --- Tokens ------------------------------------------------------------------------------
 
-def issue_token(cursor, account_id) -> str:
+def issue_token(cursor, company_id, account_id) -> str:
     token, now = accounts.new_token(), db.now()
-    db.insert(cursor, "tokens", digest=accounts.digest(token), account_id=account_id,
+    db.insert(cursor, "tokens", digest=accounts.digest(token), company_id=company_id, account_id=account_id,
               created_at=now, last_used_at=now)
     return token
 
 
 def end_tokens(cursor, column, value):
-    """End the live tokens with this digest, or of this account."""
+    """End the live tokens with this digest, or of this account, within the transaction's company."""
     cursor.execute(f"UPDATE tokens SET ended_at = %s WHERE {column} = %s AND ended_at IS NULL", [db.now(), value])
 
 
@@ -103,14 +97,12 @@ def address_of(request) -> str:
 def refuse_if_limited(cursor, address, email):
     """Called before any password is checked.
 
-    It first takes the address's turn, held until the transaction ends, so that tries made at
-    the same moment are checked and counted one at a time.
+    Reading the failures first takes the address's turn, held until the transaction ends, so that
+    tries made at the same moment are checked and counted one at a time.
     """
     turn = int.from_bytes(hashlib.sha256(address.encode()).digest()[:8], "big", signed=True)
-    cursor.execute("SELECT pg_advisory_xact_lock(%s)", [turn])
     now = db.now()
-    failed = db.many(cursor, "SELECT email, at FROM sign_in_failures WHERE address = %s AND at > %s ORDER BY at",
-                     address, now - WINDOW)
+    failed = db.many(cursor, "SELECT * FROM failures_of(%s, %s, %s)", turn, address, now - WINDOW)
     of_email = [failure["at"] for failure in failed if failure["email"] == email]
     of_all = [failure["at"] for failure in failed]
     # A rule blocks until fewer than its number of failures are younger than the window.
@@ -123,7 +115,7 @@ def refuse_if_limited(cursor, address, email):
 
 
 def count_failure(cursor, address, email):
-    db.insert(cursor, "sign_in_failures", address=address, email=email, at=db.now())
+    cursor.execute("SELECT record_failure(%s, %s, %s)", [address, email, db.now()])
 
 
 def require_uncommon(password):
@@ -138,16 +130,15 @@ def sign_in(body: models.SignIn, request: Request, sent: Sent):
     email, address = accounts.email_key(body.email), address_of(request)
     with db.transaction() as cursor:
         refuse_if_limited(cursor, address, email)
-        # FOR SHARE waits for a change of this password, so the old one cannot slip past it.
-        account = db.one(
-            cursor, "SELECT id, password_hash, disabled_at FROM accounts WHERE email_key = %s FOR SHARE", email)
+        account = db.one(cursor, "SELECT * FROM sign_in_account(%s)", email)  # and holds its row
         stored = account and account["password_hash"]
         # One check whoever it is, so that every failure takes the same time.
         right = accounts.password_matches(stored or accounts.NOBODY, body.password)
         if right and stored and account["disabled_at"] is None:
-            if sent:
-                end_tokens(cursor, "digest", accounts.digest(sent.credentials))
-            return {"token": issue_token(cursor, account["id"])}
+            if sent:  # whichever company it belongs to
+                cursor.execute("SELECT end_token(%s, %s)", [accounts.digest(sent.credentials), db.now()])
+            db.use_company(cursor, account["company_id"])
+            return {"token": issue_token(cursor, account["company_id"], account["id"])}
         count_failure(cursor, address, email)
     # Raised out here: inside the transaction it would undo the count.
     raise Refused(401, "sign_in_failed",
@@ -156,7 +147,7 @@ def sign_in(body: models.SignIn, request: Request, sent: Sent):
 
 @router.post("/sign-out", status_code=204)
 def sign_out(actor: Actor):
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         end_tokens(cursor, "digest", actor.token)
 
 
@@ -166,13 +157,12 @@ def choose_first_password(body: models.Setup):
     failed = Refused(401, "setup_failed",
                      "The email or setup code is wrong, or the code can no longer be used.")
     with db.transaction() as cursor:
-        if not db.one(cursor, f"SELECT id FROM accounts WHERE {REDEEMABLE}", *wanted):
+        if not db.one(cursor, "SELECT setup_possible(%s, %s, %s) AS found", *wanted)["found"]:
             raise failed  # before any hashing: an unknown code costs nothing
         require_uncommon(body.password)
-        used = cursor.execute(
-            "UPDATE accounts SET password_hash = %s, setup_code_hash = NULL, setup_code_expires_at = NULL "
-            f"WHERE {REDEEMABLE}", [accounts.HASHER.hash(body.password), *wanted])
-        if not used.rowcount:
+        used = db.one(cursor, "SELECT redeem_setup(%s, %s, %s, %s) AS used",
+                      *wanted, accounts.HASHER.hash(body.password))
+        if not used["used"]:
             raise failed  # used or replaced since it was looked at
 
 
@@ -186,7 +176,7 @@ def shown(account) -> dict:
 
 @router.get("/me")
 def read_me(actor: Actor):
-    with db.transaction(snapshot=True) as cursor:
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         account = db.one(
             cursor,
             "SELECT a.*, c.name AS company FROM accounts a JOIN companies c ON c.id = a.company_id WHERE a.id = %s",
@@ -198,14 +188,14 @@ def read_me(actor: Actor):
 @router.post("/me/password", responses=refusals(400, 403, 422, 429))
 def change_password(body: models.PasswordChange, request: Request, actor: Actor):
     address = address_of(request)
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         refuse_if_limited(cursor, address, actor.email_key)
         stored = db.one(cursor, "SELECT password_hash FROM accounts WHERE id = %s FOR NO KEY UPDATE", actor.id)
         if accounts.password_matches(stored["password_hash"], body.current_password):
             require_uncommon(body.new_password)
             db.update(cursor, "accounts", actor.id, password_hash=accounts.HASHER.hash(body.new_password))
             end_tokens(cursor, "account_id", actor.id)
-            return {"token": issue_token(cursor, actor.id)}
+            return {"token": issue_token(cursor, actor.company_id, actor.id)}
         count_failure(cursor, address, actor.email_key)
     raise Refused(403, "wrong_password", "Your current password is wrong.")
 
@@ -227,14 +217,14 @@ def require_enabled(account):
 
 @router.get("/accounts")
 def list_accounts(actor: Actor):
-    with db.transaction(snapshot=True) as cursor:
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         found = db.many(cursor, "SELECT * FROM accounts WHERE company_id = %s ORDER BY id", actor.company_id)
         return [shown(account) for account in found]
 
 
 @router.post("/accounts", status_code=201, responses=refusals(400, 403, 409, 422))
 def create_account(body: models.NewAccount, admin: Admin):
-    with db.transaction() as cursor:
+    with db.transaction(admin.company_id) as cursor:
         created = accounts.create(cursor, admin.company_id, body.email, body.name, body.admin, admin.id)
         if not created:
             raise Refused(409, "email_taken", "An account with this email already exists.")
@@ -244,7 +234,7 @@ def create_account(body: models.NewAccount, admin: Admin):
 
 @router.post("/accounts/{account_id}/setup-code", responses=refusals(403, 404, 409, 422))
 def new_setup_code(account_id: int, admin: Admin):
-    with db.transaction() as cursor:
+    with db.transaction(admin.company_id) as cursor:
         # Locked: a setup under way finishes first, or finds its code replaced.
         account = company_account(cursor, admin, account_id, "FOR NO KEY UPDATE")
         require_enabled(account)
@@ -256,7 +246,7 @@ def new_setup_code(account_id: int, admin: Admin):
 
 @router.post("/accounts/{account_id}/disable", responses=refusals(403, 404, 409, 422))
 def disable_account(account_id: int, admin: Admin):
-    with db.transaction() as cursor:
+    with db.transaction(admin.company_id) as cursor:
         # One disable at a time in a company, and whoever waited reads both accounts again. So two
         # admins, or a ring of them, cannot leave the company without one.
         db.one(cursor, "SELECT id FROM companies WHERE id = %s FOR NO KEY UPDATE", admin.company_id)

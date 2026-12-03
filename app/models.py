@@ -76,6 +76,11 @@ class NewSystem(Body):
     intended_purpose: Required
 
 
+class NewRole(Body):
+    account_id: Annotated[int, Field(strict=True)]
+    role: Literal["writer", "approver"]
+
+
 class VersionPatch(Body):
     intended_purpose: Required = None
     misuse_note: str = None
@@ -161,6 +166,26 @@ class NewRun(Body):
     value: Number
     run_at: AwareDatetime
     evidence: Required
+
+
+SentId = Annotated[str, Field(min_length=1, max_length=200)]  # the tool's own id; 200 fits the unique index
+
+
+class NewKey(Body):
+    name: Required
+    days: Annotated[int, Field(strict=True, ge=1, le=365)]
+
+
+class Result(Body):
+    test: Annotated[int, Field(strict=True)]
+    value: Number
+    measured_at: AwareDatetime
+    result_id: SentId
+
+
+class Incident(Body):
+    summary: Required
+    incident_id: SentId
 
 
 # --- Refusals ----------------------------------------------------------------------------

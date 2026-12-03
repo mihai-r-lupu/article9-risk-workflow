@@ -8,6 +8,10 @@ services:
       POSTGRES_DB: art9
     ports:
       - "127.0.0.1:5432:5432"
+    healthcheck:  # over the network: the server answers there only once schema.sql has been applied
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "art9"]
+      interval: 1s
+      retries: 60
     volumes:
       - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
       - data:/var/lib/postgresql/data

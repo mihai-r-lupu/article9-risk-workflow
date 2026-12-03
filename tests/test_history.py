@@ -13,9 +13,10 @@ def test_two_approved_versions_verify_with_every_event_counted():
     """Red if a write stops recording its event, or records two."""
     first, _ = two_approved_versions()
 
-    # Version 1: created, notes, risk, measure, test, run, submitted, approved = 8.
-    # Version 2: opened, run, submitted, previous superseded, approved = 5.
-    assert verify(first.system) == {"ok": True, "events": 13}
+    # Version 1: created, alice made its writer, notes, risk, measure, test, run, submitted, bob made
+    # an approver, approved = 10. Version 2: opened, run, submitted, carol made an approver,
+    # previous superseded, approved = 6. The three role events belong to the system, not a version.
+    assert verify(first.system) == {"ok": True, "events": 16}
 
 
 def test_every_other_kind_of_change_writes_one_event_with_its_values():
@@ -40,14 +41,16 @@ def test_every_other_kind_of_change_writes_one_event_with_its_values():
     written = events(draft.system)[seen:]
 
     assert [(e["action"], e["actor_name"]) for e in written] == [
+        ("role_given", "keeper"),  # ana made a writer before her first write
         ("risk_changed", "ana"), ("risk_marked_outside_scope", "ana"), ("risk_back_in_scope", "ana"),
         ("measure_changed", "ana"), ("measure_withdrawn", "ana"), ("test_changed", "ana"),
         ("test_withdrawn", "ana"), ("version_changed", "ana"), ("version_submitted", "alice"),
+        ("role_given", "keeper"),  # bob made an approver before he sends it back
         ("changes_requested", "bob"), ("risk_withdrawn", "ana"),
     ]
-    assert written[0]["data"]["severity"] == 5
-    assert written[5]["data"]["threshold"] == 0.9
-    assert written[9]["data"] == {"reason": "Explain the rationale."}
+    assert written[1]["data"]["severity"] == 5
+    assert written[6]["data"]["threshold"] == 0.9
+    assert written[11]["data"] == {"reason": "Explain the rationale."}
     assert verify(draft.system)["ok"] is True
 
 
@@ -75,7 +78,7 @@ def test_the_database_refuses_to_change_or_remove_events(database, statement):
         with pytest.raises(psycopg.errors.RaiseException, match="history events cannot be changed"):
             connection.execute(statement)
 
-    assert verify(draft.system) == {"ok": True, "events": 8}
+    assert verify(draft.system) == {"ok": True, "events": 10}  # 8, and alice and bob given their roles
 
 
 NTH_EVENT = "id = (SELECT id FROM events ORDER BY id OFFSET {} LIMIT 1)"
@@ -119,7 +122,8 @@ def test_the_database_refuses_a_second_approved_or_open_version(database, existi
     with psycopg.connect(database) as connection:
         with pytest.raises(psycopg.errors.UniqueViolation) as refusal:
             connection.execute(
-                "INSERT INTO versions (system_id, number, state, reason, intended_purpose, opened_by) "
-                "VALUES (%s, 2, %s, 'incident', 'x', %s)", [system, second, account_id("mallory")])
+                "INSERT INTO versions (company_id, system_id, number, state, reason, intended_purpose, opened_by) "
+                "SELECT company_id, id, 2, %s, 'incident', 'x', %s FROM systems WHERE id = %s",
+                [second, account_id("mallory"), system])
 
     assert refusal.value.diag.constraint_name == index

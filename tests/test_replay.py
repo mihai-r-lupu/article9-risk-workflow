@@ -40,8 +40,9 @@ def test_the_state_in_review_is_named_in_words(database):
 def test_a_version_row_without_events_is_reported(database):
     """Red if verify stops looking for rows the history never opened."""
     draft = approved_system()
-    sql(database, "INSERT INTO versions (system_id, number, reason, intended_purpose, opened_by) "
-                  "VALUES (%s, 2, 'incident', 'x', %s)", draft.system, account_id("mallory"))
+    sql(database, "INSERT INTO versions (company_id, system_id, number, reason, intended_purpose, opened_by) "
+                  "SELECT company_id, id, 2, 'incident', 'x', %s FROM systems WHERE id = %s",
+        account_id("mallory"), draft.system)
 
     assert verify(draft.system) == broken("Version 2 has no history.")
 
@@ -149,8 +150,9 @@ def test_the_database_refuses_an_event_without_a_finite_time(database, value):
     with psycopg.connect(database) as connection:
         with pytest.raises(psycopg.errors.CheckViolation) as refusal:
             connection.execute(
-                "INSERT INTO events (system_id, version_id, actor, actor_name, action, data, at, previous_hash, hash) "
-                f"VALUES (%s, %s, %s, 'mallory', 'x', '{{}}', '{value}', 'x', 'x')",
-                [draft.system, draft.version, mallory])
+                "INSERT INTO events (company_id, system_id, version_id, actor, actor_name, action, data, at, "
+                "previous_hash, hash) SELECT company_id, system_id, id, %s, 'mallory', 'x', "
+                f"'{{}}', '{value}', 'x', 'x' FROM versions WHERE id = %s",
+                [mallory, draft.version])
 
     assert refusal.value.diag.constraint_name == "events_at_check"

@@ -12,6 +12,7 @@ TEXT_FIELDS = (
     "deployer_note", "vulnerable_note", "post_market_note",
 )
 PASS_MARK = ("metric", "comparator", "threshold")
+INCIDENT = ("id", "incident_id", "summary", "sent_by", "sent_by_name", "received_at")
 
 
 def plain(value):
@@ -31,6 +32,23 @@ def digest(value) -> str:
     """SHA-256 of one canonical JSON spelling of the value."""
     text = json.dumps(plain(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def sent(row) -> dict:
+    """A run or an incident as a read shows it: the key that sent it, by id and name, or None."""
+    row = dict(row)
+    name = row.pop("sent_by_name")
+    row["sent_by"] = None if row["sent_by"] is None else {"id": row["sent_by"], "name": name}
+    return row
+
+
+def incident(row) -> dict:
+    return sent({name: row[name] for name in INCIDENT})
+
+
+def record_of(row) -> dict:
+    """A stored record as answers and the history carry it: its company is not part of what it says."""
+    return {name: value for name, value in row.items() if name != "company_id"}
 
 
 def passes(test, value) -> bool:
@@ -59,10 +77,14 @@ def read(cursor, version) -> dict:
         "WHERE r.version_id = %s ORDER BY u.run_at, u.id",
         version["id"],
     )
+    incidents = db.many(cursor, "SELECT * FROM incidents WHERE version_id = %s ORDER BY id", version["id"])
+
+    for row in (*risks, *measures, *tests, *runs):
+        del row["company_id"]
 
     runs_of, measures_of, tests_of = defaultdict(list), defaultdict(list), defaultdict(list)
     for run in runs:
-        runs_of[run.pop("test_id")].append(run)
+        runs_of[run.pop("test_id")].append(sent(run))
     for measure in measures:
         measures_of[measure.pop("risk_id")].append(measure)
     for test in tests:
@@ -83,6 +105,7 @@ def read(cursor, version) -> dict:
         **{name: version[name] for name in TEXT_FIELDS},
         "text_changed_by": version["text_changed_by"],
         "risks": risks,
+        "incidents": [incident(row) for row in incidents],
     })
 
 
@@ -145,21 +168,43 @@ def gaps(version_id, content) -> list[dict]:
     return found
 
 
-def earlier_results(cursor, version) -> dict:
-    """(value, evidence ignoring case) of every run in an earlier version: the latest such version."""
-    runs = db.many(
+def earlier_runs(cursor, version) -> list[dict]:
+    """Value, evidence and version number of every run in an earlier version, by version number."""
+    return db.many(
         cursor,
         "SELECT u.value, u.evidence, v.number FROM runs u JOIN tests t ON t.id = u.test_id "
         "JOIN risks r ON r.id = t.risk_id JOIN versions v ON v.id = r.version_id "
         "WHERE v.system_id = %s AND v.number < %s ORDER BY v.number",
         version["system_id"], version["number"],
     )
+
+
+def runs_before(version, versions) -> list[dict]:
+    """The same, from the system's versions with their content, as the history check is given them.
+    A version's content holds every run of every test of every risk, withdrawn ones included."""
+    earlier = sorted((other for other in versions if other["number"] < version["number"]),
+                     key=lambda other: other["number"])
+    return [{"value": run["value"], "evidence": run["evidence"], "number": other["number"]}
+            for other in earlier for risk in other["content"]["risks"] for test in risk["tests"]
+            for run in test["runs"]]
+
+
+def earlier_results(runs) -> dict:
+    """(value, evidence ignoring case) of every run in an earlier version: the latest such version."""
     return {(run["value"], run["evidence"].casefold()): run["number"] for run in runs}
 
 
 def set_aside(cursor, version, content) -> list[dict]:
-    """What the version has put aside or reused. The approver accepts each one, with a reason."""
-    earlier = earlier_results(cursor, version)
+    """What the version has put aside or reused, read from the database."""
+    return put_aside(version, content, earlier_runs(cursor, version))
+
+
+def put_aside(version, content, runs) -> list[dict]:
+    """What the version has put aside or reused. The approver accepts each one, with a reason.
+
+    `runs` are those of the earlier versions, as `earlier_runs` or `runs_before` give them.
+    """
+    earlier = earlier_results(runs)
     found = []
 
     def item(kind, record, **says):

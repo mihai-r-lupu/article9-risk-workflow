@@ -4,7 +4,7 @@ import psycopg
 import pytest
 
 from helpers import (TEST, accepted, add_measure, add_risk, add_run, add_test, approval, approve,
-                     approved_system, call, complete_draft, events, read, record, refused, reopen,
+                     approved_system, call, complete_draft, events, forge_approver, read, record, refused, reopen,
                      run_all_tests, set_aside, submit, verify)
 
 
@@ -290,10 +290,11 @@ def test_accepting_an_item_twice_is_refused():
     assert answer["message"] == NOT_LISTED
 
 
-def test_the_acceptance_checks_come_after_the_others_and_unknown_items_first():
+def test_the_acceptance_checks_come_after_the_others_and_unknown_items_first(database):
     """Red if the list is checked before the older rules, or missing before unknown."""
     draft, measure, _ = waiting_for_approval()
     unknown = ("withdrawn_risk", 10**6)
+    forge_approver(database, draft.version, "alice")  # so the "worked on it" rule is what refuses her
 
     refuse(draft, 403, "approver_conflict", accepted(unknown), actor="alice")
     refuse(draft, 422, "invalid_input", accepted(measure, unknown))  # one is missing, one unknown

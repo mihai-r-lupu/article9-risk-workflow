@@ -29,7 +29,7 @@ def test_every_system_is_listed_with_its_versions_and_their_states():
 
 def test_a_version_read_names_its_system():
     """Red if the name is not read from the system."""
-    created = call("POST", "/systems", "alice", {"name": "Credit scoring", "intended_purpose": "p"})
+    created = call("POST", "/systems", "admin", {"name": "Credit scoring", "intended_purpose": "p"})
 
     assert read(created["version"]["id"])["system_name"] == "Credit scoring"
 
@@ -123,9 +123,9 @@ def test_two_systems_keep_to_themselves():
     approve(other_next, "carol")
     assert [read(version)["state"] for version in (one_next, other_next)] == ["approved", "approved"]
     for system, versions in ((one.system, {one.version, one_next}), (other.system, {other.version, other_next})):
-        assert verify(system) == {"ok": True, "events": 13}
+        assert verify(system) == {"ok": True, "events": 16}  # 13, and alice, bob and carol given their roles
         assert {(event["system_id"], event["version_id"]) for event in events(system)} == {
-            (system, version) for version in versions}
+            (system, version) for version in versions | {None}}  # a role event names no version
 
 
 def system_with_report(evidence):
