@@ -106,7 +106,7 @@ def check(asked) -> list[str]:
     if not verified:  # named as the note claims them: the start of the public key the key command printed
         claimed = ", ".join(f"{name}+{key_id.hex()}" for name, key_id, _ in signatures)
         raise Failed(f"The receipt says it was signed by {claimed}, not by any key you gave. "
-                     "If the service changed its key, give the new public key you saved then.")
+                     "Give the public key you saved that begins with that name and key ID.")
     if said["service"] not in verified:
         raise Failed(f"The receipt names service {said['service']}, but it is signed by the key of {verified[0]}.")
 

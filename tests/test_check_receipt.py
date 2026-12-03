@@ -218,7 +218,7 @@ def test_a_receipt_by_a_key_not_given_is_refused(database, tmp_path):
     # Fails with the exit code and what the checker printed.
     assert check(kept, export(tmp_path, kept.system), key=other) == (
         1, f"The receipt says it was signed by {name}+{key_id}, not by any key you gave. "
-           "If the service changed its key, give the new public key you saved then.\n")
+           "Give the public key you saved that begins with that name and key ID.\n")
 
 
 @pytest.mark.parametrize("line, replacement, problem", [
