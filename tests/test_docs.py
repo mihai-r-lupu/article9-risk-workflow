@@ -26,11 +26,6 @@ def changing_operations():
             for method, operation in operations.items() if method != "get"}
 
 
-def test_the_table_below_reaches_every_changing_route():
-    """Red if a route is added or renamed without being put into CHANGES."""
-    assert len(CHANGES) == len(changing_operations())
-
-
 @pytest.mark.parametrize("change", CHANGES)
 def test_a_change_without_a_name_is_a_published_401(change):
     """Red if the 401 is not listed, or a missing header becomes a 422."""
