@@ -7,7 +7,7 @@ services:
       POSTGRES_PASSWORD: art9  # local trial only; the port is bound to this machine
       POSTGRES_DB: art9
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${ART9_DB_PORT:-5432}:5432"
     healthcheck:  # over the network: the server answers there only once schema.sql has been applied
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "art9"]
       interval: 1s

@@ -43,6 +43,11 @@ export RECEIPT_KEY_FILE="$HOME/art9-receipt.key"
 uvicorn app.main:app --no-proxy-headers
 ```
 
+If `docker compose up` fails because port 5432 is in use (Docker says "ports are not available",
+"address already in use" or "port is already allocated"), something on your machine already uses it,
+often a PostgreSQL of your own. Run `export ART9_DB_PORT=55432` first, then use `localhost:55432`
+instead of `localhost:5432` in `DATABASE_URL` and `OWNER_DATABASE_URL`.
+
 The key command prints the service's public key. Keep a copy: the checker uses it.
 
 With your own PostgreSQL: create an empty database, and set `OWNER_DATABASE_URL` to it as a user
