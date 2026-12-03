@@ -379,12 +379,15 @@ A monitoring tool sends results and incidents with a key of its own. 9(2)(c):
   time it was measured and the time the service received it.
 - A version opened by a key is on the list of reviews due until it is approved.
 
-Continuing from "Run it": as the admin, create a key for the "CV ranking" system, then report an
-incident with it.
+Continuing from "Run it": sign in again as the admin (a token ends an hour after its last use),
+create a key for the "CV ranking" system, then report an incident with it.
 
 ```sh
+TOKEN=$(curl -s http://127.0.0.1:8000/sign-in -H 'Content-Type: application/json' \
+  -d '{"email": "alice@example.com", "password": "a long passphrase of your own"}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
 SYSTEM=$(curl -s http://127.0.0.1:8000/systems -H "Authorization: Bearer $TOKEN" \
-  | python3 -c 'import json, sys; print([s["id"] for s in json.load(sys.stdin) if s["name"] == "CV ranking"][0])')
+  | python3 -c 'import json, sys; print(next(s["id"] for s in json.load(sys.stdin) if s["name"] == "CV ranking"))')
 KEY=$(curl -s http://127.0.0.1:8000/systems/$SYSTEM/monitoring-keys -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{"name": "bias monitor", "days": 30}' \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["key"])')
@@ -392,7 +395,9 @@ curl -s http://127.0.0.1:8000/monitoring/incidents -H "Authorization: Bearer $KE
   -d '{"summary": "Complaints from rejected applicants doubled this week.", "incident_id": "ticket-1"}'
 ```
 
-The answer says `added`: version 1 is still a draft.
+The answer says `opened_version` and names version 2: version 1 was signed off in "Run it", so the
+incident opens a new draft. Sent before the sign-off, it says `added` if version 1 is a draft, or
+`sent_back_and_added` if it is in review, which sends version 1 back to draft.
 
 ### Receipts
 
