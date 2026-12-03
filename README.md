@@ -115,7 +115,7 @@ test creates a schema of its own and drops it afterwards. Without it they start 
 | `PATCH /tests/{id}` | Change the pass mark, before the first run only |
 | `POST /tests/{id}/withdraw` | Withdraw a test (`reason`) |
 | `POST /tests/{id}/runs` | Record a run (`value`, `run_at` with a time zone, `evidence`) |
-| `GET /reviews/due` | Approved versions whose next review date is today or earlier (UTC) |
+| `GET /reviews/due` | Open versions a monitoring key opened, then approved versions whose next review date is today or earlier (UTC) |
 | `GET /systems/{id}/events` | The history of a system |
 | `GET /systems/{id}/history/verify` | Check the history and the signed-off versions |
 | `POST /systems/{id}/monitoring-keys` | Admin: a key for a monitoring tool (`name`, `days`); returns the key, shown once |
@@ -307,8 +307,8 @@ A monitoring tool sends results and incidents with a key of its own. 9(2)(c):
 - A result follows the rules of a typed run (see "Pass marks and runs"). When the newest version
   is approved and none is open, it must be dated after that approval. A result for a test that
   was withdrawn, or whose risk was withdrawn, is refused.
-- A failing result refused because it was measured before the newest approval is still kept in
-  the history, so a failure the approver could not have seen is on record.
+- A failing result refused only because it was measured before the newest approval is still kept
+  in the history, so a failure the approver could not have seen is on record.
   Our design choice, not required by Article 9.
 - Sent again with the same id and the same contents, a result or an incident gets the same
   answer and adds nothing. Sent again with the same id and other contents, it is refused: the
@@ -353,7 +353,7 @@ The answer says `added`: version 1 is still a draft.
 - A withdrawn test is linked only to tests added to the same risk. A risk withdrawn and added again is listed, but not linked.
 - The history check cannot confirm that a role was given by an admin, or to an account that was not disabled: neither is in the history.
 - Anyone holding a monitoring key can send results for its system until it expires or is revoked. Requests are not signed, and how often a tool calls is not limited.
-- A result measured before the newest approval but received after it is refused, as a typed run would be. A failing one is kept in the history, but it opens no version: the tool has to measure again for it to count.
+- A result measured before the newest approval but received after it is refused, as a typed run would be. A failing one that meets every other rule is kept in the history, but it opens no version: the tool has to measure again for it to count.
 - A tool that sends a new result or incident while a version is in review sends it back each time, so the approval has to come between two sends.
 - A version opened by a wrong result cannot be discarded. A person records a later run, and the approver accepts the failed one with a reason.
 - An incident added to a version opened for another reason adds no gap. The approver sees it in the version.
