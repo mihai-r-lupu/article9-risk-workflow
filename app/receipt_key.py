@@ -21,12 +21,12 @@ def main(argv=None) -> int:
         return 1
     signing, public = signed_note.generate(asked.name)
     try:
+        # Created here, never opened if it exists, and only ever readable and writable by its owner.
         written = os.open(asked.file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         print(f"{asked.file} already exists. Nothing was written.")
         return 1
     with os.fdopen(written, "w") as file:
-        os.fchmod(file.fileno(), 0o600)  # whatever the umask: only its owner reads or writes it
         file.write(signing + "\n")
     print(f"Signing key written to {asked.file}. Keep it secret.")
     print("Public key, to save and give to whoever checks receipts:")
