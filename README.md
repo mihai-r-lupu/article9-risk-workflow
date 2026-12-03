@@ -32,10 +32,12 @@ requested.
 With Docker:
 
 ```sh
-docker compose up -d                 # PostgreSQL 16; schema.sql is applied on first start
+docker compose up -d --wait          # PostgreSQL 16; schema.sql is applied on first start
 python3.12 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-export DATABASE_URL=postgresql://art9:art9@localhost:5432/art9
+# once: the service's own login, which the database's rules bind
+docker compose exec db psql -U art9 -c "CREATE ROLE art9_app LOGIN PASSWORD 'art9app' IN ROLE art9_service"
+export DATABASE_URL=postgresql://art9_app:art9app@localhost:5432/art9
 python -m app.receipt_key --name art9.example.com --file "$HOME/art9-receipt.key"  # once
 export RECEIPT_KEY_FILE="$HOME/art9-receipt.key"
 uvicorn app.main:app --no-proxy-headers
@@ -43,13 +45,22 @@ uvicorn app.main:app --no-proxy-headers
 
 The key command prints the service's public key. Keep a copy: the checker uses it.
 
-With your own PostgreSQL: create an empty database, set `DATABASE_URL` to it, run
-`psql "$DATABASE_URL" -f schema.sql`, then install and start as above.
+With your own PostgreSQL: create an empty database, and set `OWNER_DATABASE_URL` to it as a user
+who may create roles. That user will own the tables.
 
-In a second terminal, activate the same virtual environment and export the same `DATABASE_URL`.
+```sh
+psql "$OWNER_DATABASE_URL" -f schema.sql
+psql "$OWNER_DATABASE_URL" -c "CREATE ROLE art9_app LOGIN PASSWORD 'art9app' IN ROLE art9_service"
+```
+
+Set `DATABASE_URL` to the same database as `art9_app`, then install and start as above.
+
+In a second terminal, activate the same virtual environment and set `OWNER_DATABASE_URL`, the
+connection of the tables' owner, which only this command uses.
 Then create the company and its first admin; the command prints a one-time setup code.
 
 ```sh
+export OWNER_DATABASE_URL=postgresql://art9:art9@localhost:5432/art9   # with Docker
 python -m app.first_admin --company Acme --email alice@example.com --name Alice
 ```
 
@@ -99,6 +110,8 @@ pytest
 The tests run against a real PostgreSQL. With `DATABASE_URL` set they use that server: each
 test creates a schema of its own and drops it afterwards. Without it they start one from the
 `pixeltable-pgserver` package (tried on Linux x86_64 only).
+With `DATABASE_URL` set, it must be a superuser (the Docker database's own user is); the tests'
+own login role stays behind.
 
 ## Endpoints
 
@@ -113,7 +126,7 @@ test creates a schema of its own and drops it afterwards. Without it they start 
 | `POST /accounts` | Admin: create an account (`email`, `name`, `admin`); returns its setup code |
 | `POST /accounts/{id}/setup-code` | Admin: a new setup code, for an account with no password yet |
 | `POST /accounts/{id}/disable` | Admin: disable an account |
-| `GET /systems` | Every system with its versions and their states |
+| `GET /systems` | Every system of your company, with its versions and their states |
 | `POST /systems` | Admin: record a system (`name`, `intended_purpose`) and open version 1 |
 | `GET /systems/{id}/roles` | Who holds which role on a system |
 | `POST /systems/{id}/roles` | Admin: give a person a role on a system (`account_id`, `role`: `writer` or `approver`) |
@@ -211,6 +224,25 @@ who sign it off is our design choice.
 - The history check confirms that each role change was allowed when it was made, and that each
   approval came from someone who held the approver role at that moment.
 - The rule that nobody approves a version they worked on stays, as a second guard.
+
+### Customers kept apart
+
+- Each company's data is kept apart by the database itself, not only by the service's code. Every
+  record carries its company, and the database refuses a link between two companies' records. Ids
+  kept inside a record's data, such as who last wrote each text, are not links; the service writes
+  them only from the signed-in account.
+- The service connects as a restricted database user. It cannot skip these rules, owns no table,
+  and cannot delete anything or change the history.
+- The company always comes from the signed-in account, never from anything a request says. Another
+  company's system, version or account answers 404, exactly like one that does not exist.
+- The operator creates each company and its first admin with the command above, run once per
+  company.
+- The history's hash covers the company, so a system's history moved to another company is
+  reported by the history check.
+- The whole test suite runs the service as the restricted user, so every request in the tests goes
+  through these rules; the tests' own SQL runs as the owner. One test fails if any table lacks its
+  rule, if any link could join two companies, or if the service's user could skip the rules,
+  delete a row or change the history.
 
 ### Gaps that block submission
 
@@ -378,7 +410,9 @@ Our design choice, not required by Article 9.
 - The sign-in limit counts the address that connects to the service. Behind a proxy every sign-in comes from the proxy's address, and the limit then holds for everyone at once. Behind a proxy you trust, start uvicorn without `--no-proxy-headers` and with `--forwarded-allow-ips` set to the proxy's address.
 - Someone with many addresses gets 5 tries per email from each, every 15 minutes. Everyone behind one shared address shares its limit.
 - There is no second sign-in factor.
-- There is no separation between customers' data.
+- Customers share one database. A separate database per customer, for those who need it, is not built. The database's owner and superusers are not bound by the rules.
+- Record numbers are shared by all companies, so a company could estimate others' volume from the gaps between its own numbers.
+- An email can belong to only one account in the whole service. An admin who tries to create an account with an email another company uses learns that it is taken.
 - The history check detects an edited or removed event. On its own it may not detect the newest events being removed, or someone with database administrator rights rewriting the history from any point onward with new hashes. With a receipt, the checker detects such a removal or rewrite of anything up to the receipt's last entry; after it, it does not. Neither detects someone who can write to the database adding false events that follow the rules after the receipt's last entry, or changing a version's content, including who it says last wrote each text and record, before it is approved.
 - The service signs the history it holds when asked, even one already rewritten. A receipt shows what the service held at that moment.
 - The service could show different customers different histories. Nothing outside it, such as a public log or a witness, would notice.
