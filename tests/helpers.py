@@ -56,7 +56,7 @@ def published(response):
         response.read()
         schema = resolve(shown["content"]["application/json"]["schema"])
         assert {"code", "message"} <= set(schema.get("required", [])), f"{where}: /docs shows {schema}"
-        assert fits(response.json(), schema), f"{where} with {response.text}, /docs shows {schema}"
+        assert fits(response.json(), schema), f"{where} with {printable(response)}, /docs shows {schema}"
 
 
 def resolve(schema):
@@ -108,7 +108,7 @@ def keeps_secrets(response):
     if request.method == "POST" and response.is_success and response.content:
         body = response.json()
         if isinstance(body, dict):  # the role routes answer a list
-            handed_out = body.get("token") or body.get("setup_code") or body.get("key")
+            handed_out = next((body[name] for name in ISSUED if body.get(name)), None)
     where = f"{request.method} {request.url.path} answered {response.status_code}"
     assert "$argon2" not in text, f"{where} with a password hash"
     assert not any(password in text for password in SECRETS["passwords"]), f"{where} with a password"
@@ -342,6 +342,20 @@ def send(method, url, actor=None, body=None, headers=None, via=client, roles=Tru
     return via.request(method, url, json=body, headers={**signed, **(headers or {})}, **options)
 
 
+ISSUED = ("token", "setup_code", "key")  # what an answer hands out once
+
+
+def printable(response) -> str:
+    """An answer as a failure message may show it: an issued secret is shown by its name only."""
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text
+    if isinstance(body, dict):
+        body = {name: f"<{name}>" if name in ISSUED else value for name, value in body.items()}
+    return json.dumps(body)
+
+
 def call(method, url, actor=None, body=None, roles=True):
     """A request that must succeed."""
     response = send(method, url, actor, body, roles=roles)
@@ -355,7 +369,7 @@ def refused(status, code, method, url, actor=None, body=None, roles=True):
     answer = response.json()
     got = answer.get("code") if isinstance(answer, dict) else None  # the role routes answer a list
     assert (response.status_code, got) == (status, code), (
-        f"{method} {url} as {actor}: expected {status} {code}, got {response.status_code} {response.text}"
+        f"{method} {url} as {actor}: expected {status} {code}, got {response.status_code} {printable(response)}"
     )
     return answer
 

@@ -13,8 +13,9 @@ import pytest
 
 from helpers import (RISK, accepted, account, account_id, add_run, add_test, approval, approve, approved_system,
                      bearer, broken, call, client, complete_draft, events, forge, gap_codes, keyed, named, new_key,
-                     new_system, now, read, record, refused, reopen, result_body, rows, run_all_tests, send,
-                     send_incident, send_result, set_aside, shifted, sql, submit, two_approved_versions, verify)
+                     new_system, now, printable, read, record, refused, reopen, result_body, rows, run_all_tests,
+                     send, send_incident, send_result, set_aside, shifted, sql, submit, two_approved_versions,
+                     verify)
 from test_concurrency import outcomes, race
 from test_sign_in import closed_routes
 
@@ -30,7 +31,7 @@ SENDING = ("/monitoring/results", "/monitoring/incidents")
 def answered(response, status=201):
     """The body of a response that must have this status; if not, what came back instead."""
     assert response.status_code == status, (
-        f"{response.request.method} {response.request.url.path}: {response.status_code} {response.text}")
+        f"{response.request.method} {response.request.url.path}: {response.status_code} {printable(response)}")
     return response.json()
 
 
@@ -111,7 +112,7 @@ def test_a_key_lasts_a_whole_number_of_days_from_1_to_365(days, status):
 
     response = send("POST", f"/systems/{system}/monitoring-keys", "admin", {"name": "probe", "days": days})
 
-    assert response.status_code == status, response.text
+    assert response.status_code == status, printable(response)
 
 
 def test_the_list_shows_every_key_of_the_system_and_never_a_key(database):
@@ -421,7 +422,7 @@ def test_journey_a_result_sent_again_gets_the_first_answer_and_adds_nothing(data
     def again(sender, **changes):
         before = counted(database)
         response = send_result(sender, draft.test, **{**body, **changes})
-        assert (response.status_code, response.content) == (201, first.content), response.text
+        assert (response.status_code, response.content) == (201, first.content), printable(response)
         assert counted(database) == before
 
     again(key)
@@ -739,7 +740,7 @@ def test_an_unreadable_body_to_a_new_route_is_a_published_400(url):
 
     response = client.post(url.format(system), content=b'{"summary": "\xff"}', headers=headers)
 
-    assert (response.status_code, response.json()["code"]) == (400, "http_error"), response.text
+    assert (response.status_code, response.json()["code"]) == (400, "http_error"), printable(response)
 
 
 @pytest.mark.parametrize("method, url", [
@@ -762,7 +763,7 @@ def test_a_result_or_incident_that_cannot_be_stored_is_a_422(database):
     for response in (send_result(key, draft.test, result_id="r\x00"),
                      send_result(key, draft.test, result_id="r" * 201),
                      send_incident(key, incident_id="i\x00"), send_incident(key, "nul \x00 in it")):
-        assert (response.status_code, response.json()["code"]) == (422, "invalid_input"), response.text
+        assert (response.status_code, response.json()["code"]) == (422, "invalid_input"), printable(response)
     assert counted(database) == before
     assert answered(send_result(key, draft.test, result_id="🙂" * 200))["result_id"] == "🙂" * 200
 
