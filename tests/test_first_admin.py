@@ -22,9 +22,16 @@ def arguments(company="Acme", email="alice@example.com", name="Alice"):
     return [sys.executable, "-m", "app.first_admin", "--company", company, "--email", email, "--name", name]
 
 
+class Said(str):
+    """What the command printed. A failure shows it with the setup code hidden."""
+
+    def __repr__(self):
+        return repr(re.sub(r"(UTC: )\S+", r"\1<the code>", str(self)))
+
+
 def run(**asked):
     done = subprocess.run(arguments(**asked), cwd=ROOT, capture_output=True, text=True, timeout=60)
-    return done.returncode, done.stdout
+    return done.returncode, Said(done.stdout)
 
 
 def code_from(output, first_line):
@@ -122,7 +129,7 @@ def test_two_runs_at_once_create_one_admin(database):
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE))
             wait_until_waiting(database, count)
         blocker.commit()
-    finished = [(process.communicate(timeout=60)[0], process.returncode) for process in started]
+    finished = [(Said(process.communicate(timeout=60)[0]), process.returncode) for process in started]
 
     assert [status for _, status in finished] == [0, 1], finished
     assert finished[1][0] == REFUSED
@@ -153,8 +160,11 @@ def test_a_second_company_is_created_with_its_own_admin_and_code(database):
     assert stored(database)[1] == ("Borealis", "boris@example.com", "Boris", True, True, None)
     assert companies(database) == 2
     code_from(run()[1], REISSUED)  # Acme's only admin, though there are two admins in all
-    assert set_up("boris@example.com", code).status_code == 204
-    assert client.get("/me", headers=bearer(token_of("boris@example.com"))).json()["company"] == "Borealis"
+    response = set_up("boris@example.com", code)
+    assert response.status_code == 204, response.text
+    token = token_of("boris@example.com")
+    company = client.get("/me", headers=bearer(token)).json()["company"]
+    assert company == "Borealis"
 
 
 def test_a_company_is_found_whatever_its_case_and_the_spaces_around_it(database):
@@ -163,7 +173,8 @@ def test_a_company_is_found_whatever_its_case_and_the_spaces_around_it(database)
 
     new = code_from(run(company=" ACME ")[1], REISSUED)
 
-    assert set_up("alice@example.com", new).status_code == 204
+    response = set_up("alice@example.com", new)
+    assert response.status_code == 204, response.text
     assert run(company="  aCmE", email="mallory@example.com", name="Mallory") == (1, REFUSED)
     assert (companies(database), len(stored(database))) == (1, 1)
 
@@ -189,6 +200,7 @@ def test_without_the_owners_connection_the_command_creates_nothing(database, mon
 
     done = subprocess.run(arguments(), cwd=ROOT, capture_output=True, text=True, timeout=60)
 
-    assert (done.returncode, done.stdout) == (2, ""), (done.returncode, done.stdout, done.stderr)
-    assert "OWNER_DATABASE_URL is not set" in done.stderr, done.stderr
+    status, said, error = done.returncode, Said(done.stdout), done.stderr
+    assert (status, said) == (2, ""), (status, said, error)
+    assert "OWNER_DATABASE_URL is not set" in error, error
     assert (stored(database), companies(database)) == ([], 0)

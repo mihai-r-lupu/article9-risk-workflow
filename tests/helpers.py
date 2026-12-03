@@ -225,7 +225,10 @@ def ready(email, code, account_id=None):
     response = set_up(email, code)
     assert response.status_code == 204, f"setup of {email}: {response.status_code} {response.text}"
     token = token_of(email)
-    account_id = account_id or client.get("/me", headers=bearer(token)).json()["id"]
+    if not account_id:
+        me = client.get("/me", headers=bearer(token))
+        assert me.status_code == 200, f"/me of {email}: {me.status_code} {me.text}"
+        account_id = me.json()["id"]
     return {"id": account_id, "email": email, "token": token}
 
 

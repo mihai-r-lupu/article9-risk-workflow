@@ -1,5 +1,7 @@
 """Customers kept apart, checks 2 to 7: what the database itself keeps between two companies."""
 
+import hashlib
+import json
 import os
 import re
 from datetime import timedelta
@@ -17,6 +19,13 @@ from helpers import (ACCOUNTS, MEASURE, NOTES, RISK, TEST, accepted, add_measure
                      sign_in, submit, tomorrow)
 
 COMPANY_TABLES = ("accounts", "tokens", "systems", "versions", "risks", "measures", "tests", "runs", "events")
+SECRET = ("password_hash", "setup_code_hash", "digest")
+
+
+def veiled(row):
+    """A row as a failure may show it: a change of a secret still shows, the secret does not."""
+    return {name: hashlib.sha256(value.encode()).hexdigest()[:8] if name in SECRET and value else value
+            for name, value in row.items()}
 
 
 # --- Two companies -----------------------------------------------------------------------
@@ -240,8 +249,9 @@ def naming(company):
 def stored(database):
     """Every row of every table of a company's data, but for when a token was last used."""
     with psycopg.connect(database) as owner:
-        return {table: owner.execute(f"SELECT (to_jsonb(t) - 'last_used_at')::text FROM {table} t ORDER BY 1")
-                .fetchall() for table in ("companies", *COMPANY_TABLES)}
+        return {table: sorted(json.dumps(veiled(row), sort_keys=True) for row, in
+                              owner.execute(f"SELECT to_jsonb(t) - 'last_used_at' FROM {table} t"))
+                for table in ("companies", *COMPANY_TABLES)}
 
 
 def history_of(company):
@@ -269,7 +279,8 @@ def test_another_companys_record_answers_like_one_that_is_not_there(database, no
         assert seen == unknown and seen[0] == 404, (
             f"{method} {path} with the other company's {kind}: {seen}; with an unknown id: {unknown}")
 
-    assert stored(database) == before, "a refused request changed something"
+    after = stored(database)
+    assert after == before, "a refused request changed something"
     assert history_of(theirs) == their_history
 
 
@@ -284,7 +295,8 @@ def test_a_request_cannot_name_the_company_it_writes_to(database, no_answer_cros
     for url, body in bodies.items():
         response = send("POST", url, ours["admin"], {**body, "company_id": theirs["company"]}, **naming(theirs))
         assert (response.status_code, response.json()["code"]) == (422, "invalid_input"), response.text
-    assert stored(database) == before
+    after = stored(database)
+    assert after == before, "a request that named a company changed something"
 
     for url, body in bodies.items():
         made = send("POST", url, ours["admin"], body, **naming(theirs))
@@ -323,7 +335,8 @@ def test_an_email_another_company_uses_is_still_reported_as_taken(database):
                     {"email": f"{theirs['writer']}@example.com", "name": "someone", "admin": False})
 
     assert (response.status_code, response.json().get("code")) == (409, "email_taken"), response.text
-    assert stored(database) == before
+    after = stored(database)
+    assert after == before, "a refused account changed something"
 
 
 # --- Check 4: the database refuses a link between two companies --------------------------
@@ -397,7 +410,7 @@ def sees_and_writes_nothing(service, a_row_of, when):
 def test_with_no_company_named_the_service_sees_and_writes_nothing(database):
     """Red if a setting that was never set, or was set in a transaction now over, shows any row."""
     ours = build("canary-a", 0.3131313131, 0.4141414141)
-    a_row_of = {table: rows(database, f"SELECT to_jsonb(t) - 'id' FROM {table} t LIMIT 1")[0][0]
+    a_row_of = {table: veiled(rows(database, f"SELECT to_jsonb(t) - 'id' FROM {table} t LIMIT 1")[0][0])
                 for table in COMPANY_TABLES}
 
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as service:
@@ -413,6 +426,8 @@ def test_with_no_company_named_the_service_sees_and_writes_nothing(database):
 
 def test_each_lookup_before_a_company_reaches_its_own_keys_row_only(database):
     """Red if a lookup returns more than the caller needs, or touches another row."""
+    # What these answer and touch holds hashes and digests, so each is compared first and a
+    # failure names accounts and counts, never a value.
     _, theirs = two_companies()
     writer, token = theirs["writer"], ACCOUNTS[theirs["writer"]]["token"]
     email, account = f"{writer}@example.com", ACCOUNTS[writer]["id"]
@@ -423,53 +438,74 @@ def test_each_lookup_before_a_company_reaches_its_own_keys_row_only(database):
     alive = (now, now - service_sign_in.IDLE, now - service_sign_in.LIFE)
 
     def others(table, key, value):
-        return rows(database, f"SELECT (to_jsonb(t) - 'last_used_at')::text FROM {table} t "
-                              f"WHERE {key} IS DISTINCT FROM %s ORDER BY 1", value)
+        return [veiled(row) for row, in rows(database, f"SELECT to_jsonb(t) - 'last_used_at' FROM {table} t "
+                                                       f"WHERE {key} IS DISTINCT FROM %s ORDER BY 1", value)]
 
     with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as service:
         def ask(query, *params):
             found = service.execute(query, params)
             return [column.name for column in found.description], found.fetchall()
 
-        assert ask("SELECT * FROM token_account(%s, %s, %s, %s)", digest, *alive) == (
-            ["id", "name", "email_key", "company_id", "admin", "token"],
-            [(account, writer, email, theirs["company"], False, digest)])
-        assert ask("SELECT * FROM token_account(%s, %s, %s, %s)", accounts.digest("unknown"), *alive)[1] == []
-        assert ask("SELECT * FROM sign_in_account(%s)", email) == (
-            ["id", "company_id", "password_hash", "disabled_at"], [(account, theirs["company"], hashed, None)])
-        assert ask("SELECT * FROM sign_in_account(%s)", "nobody@example.com")[1] == []
+        columns, found = ask("SELECT * FROM token_account(%s, %s, %s, %s)", digest, *alive)
+        assert columns == ["id", "name", "email_key", "company_id", "admin", "token"]
+        own = found == [(account, writer, email, theirs["company"], False, digest)]
+        assert own, f"token_account answers accounts {[row[0] for row in found]}, expected only {account}"
+        count = len(ask("SELECT * FROM token_account(%s, %s, %s, %s)", accounts.digest("unknown"), *alive)[1])
+        assert count == 0, f"token_account answers an unknown token with {count} rows"
+
+        columns, found = ask("SELECT * FROM sign_in_account(%s)", email)
+        assert columns == ["id", "company_id", "password_hash", "disabled_at"]
+        own = found == [(account, theirs["company"], hashed, None)]
+        assert own, f"sign_in_account answers accounts {[row[0] for row in found]}, expected only {account}"
+        count = len(ask("SELECT * FROM sign_in_account(%s)", "nobody@example.com")[1])
+        assert count == 0, f"sign_in_account answers an unknown email with {count} rows"
 
         code = accounts.digest(waiting["setup_code"])
-        for wrong in ((email, code), ("waiting@example.com", accounts.digest("wrong"))):
-            assert ask("SELECT setup_possible(%s, %s, %s)", *wrong, now)[1] == [(False,)], wrong
-            assert ask("SELECT redeem_setup(%s, %s, %s, %s)", *wrong, now, "chosen")[1] == [(False,)], wrong
-        assert ask("SELECT setup_possible(%s, %s, %s)", "waiting@example.com", code, now)[1] == [(True,)]
+        for why, wrong in (("another account's email", (email, code)),
+                           ("a wrong code", ("waiting@example.com", accounts.digest("wrong")))):
+            possible = ask("SELECT setup_possible(%s, %s, %s)", *wrong, now)[1]
+            assert possible == [(False,)], f"setup_possible with {why}"
+            used = ask("SELECT redeem_setup(%s, %s, %s, %s)", *wrong, now, "chosen")[1]
+            assert used == [(False,)], f"redeem_setup with {why}"
+        possible = ask("SELECT setup_possible(%s, %s, %s)", "waiting@example.com", code, now)[1]
+        assert possible == [(True,)], "setup_possible with the account's own email and code"
         before = others("accounts", "id", waiting["id"])
-        assert ask("SELECT redeem_setup(%s, %s, %s, %s)", "waiting@example.com", code, now, "chosen")[1] == [(True,)]
-        assert others("accounts", "id", waiting["id"]) == before
-        assert rows(database, "SELECT password_hash FROM accounts WHERE id = %s", waiting["id"]) == [("chosen",)]
+        used = ask("SELECT redeem_setup(%s, %s, %s, %s)", "waiting@example.com", code, now, "chosen")[1]
+        assert used == [(True,)], "redeem_setup with the account's own email and code"
+        after = others("accounts", "id", waiting["id"])
+        assert after == before, "redeem_setup changed another account"
+        kept = rows(database, "SELECT password_hash = 'chosen' FROM accounts WHERE id = %s", waiting["id"])
+        assert kept == [(True,)], "redeem_setup did not keep the chosen password on its account"
 
         for address, whose in (("192.0.2.1", "one@example.com"), ("192.0.2.2", "two@example.com")):
             ask("SELECT record_failure(%s, %s, %s)", address, whose, now)
-        assert ask("SELECT * FROM failures_of(%s, %s, %s)", 1, "192.0.2.1", now - timedelta(minutes=1)) == (
-            ["email", "at"], [("one@example.com", now)])
-        assert rows(database, "SELECT address, email FROM sign_in_failures ORDER BY address") == [
-            ("192.0.2.1", "one@example.com"), ("192.0.2.2", "two@example.com")]
+        failures = ask("SELECT * FROM failures_of(%s, %s, %s)", 1, "192.0.2.1", now - timedelta(minutes=1))
+        assert failures == (["email", "at"], [("one@example.com", now)]), "failures_of for 192.0.2.1"
+        recorded = rows(database, "SELECT address, email FROM sign_in_failures ORDER BY address")
+        assert recorded == [("192.0.2.1", "one@example.com"), ("192.0.2.2", "two@example.com")]
 
         before = others("tokens", "digest", digest)
         ask("SELECT end_token(%s, %s)", digest, now)
-        assert others("tokens", "digest", digest) == before
-        assert rows(database, "SELECT ended_at FROM tokens WHERE digest = %s", digest) == [(now,)]
+        after = others("tokens", "digest", digest)
+        assert after == before, "end_token changed another token"
+        ended = rows(database, "SELECT ended_at FROM tokens WHERE digest = %s", digest)
+        assert ended == [(now,)], "end_token did not end the token it was given"
 
 
 def test_a_sign_in_sent_with_another_companys_token_ends_it(database):
     """Red if the token sent along survives because it belongs to another company."""
+    def me(token):  # the status only: a failure must not show the token
+        return client.get("/me", headers=bearer(token)).status_code
+
     ours, theirs = two_companies()
-    sent = ACCOUNTS[theirs["writer"]]["token"]
-    assert client.get("/me", headers=bearer(sent)).status_code == 200
+    sent, other = ACCOUNTS[theirs["writer"]]["token"], ACCOUNTS[theirs["approver"]]["token"]
+    status = me(sent)
+    assert status == 200, f"/me with the token before the sign-in: {status}"
 
     response = sign_in(f"{ours['writer']}@example.com", headers=bearer(sent))
 
     assert response.status_code == 200, response.text
-    assert client.get("/me", headers=bearer(sent)).status_code == 401, "the token sent along still works"
-    assert client.get("/me", headers=bearer(ACCOUNTS[theirs["approver"]]["token"])).status_code == 200
+    status = me(sent)
+    assert status == 401, "the token sent along still works"
+    status = me(other)
+    assert status == 200, f"/me with another token of that company after it: {status}"
