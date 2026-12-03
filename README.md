@@ -4,6 +4,8 @@ A small service that records the risk management of a high-risk AI system as num
 assessment versions, with sign-off by a second person and a tamper-evident history.
 Python 3.12, FastAPI, PostgreSQL.
 
+How I know it works, what comes next, and how it was made: [NOTES.md](NOTES.md).
+
 The law it follows is Article 9 of Regulation (EU) 2024/1689. Regulation (EU) 2026/1744 did
 not amend Article 9. It moved the high-risk obligations to 2 December 2027 (Annex III) and
 2 August 2028 (Annex I).
