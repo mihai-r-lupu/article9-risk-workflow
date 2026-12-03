@@ -2,7 +2,7 @@
 
 Check 7 runs it as a person does, in a separate process with no DATABASE_URL. Check 8 runs it in
 this process, so that an error escaping it fails the test with its traceback. The correction
-round's checks 1 to 7 follow at the end.
+round's checks 1 to 7 follow, then the rebase's three on role and monitoring-key events.
 """
 
 import codecs
@@ -20,8 +20,9 @@ import pytest
 from psycopg.rows import dict_row
 
 from app import check_receipt, content, history, receipt, signed_note
-from helpers import (accepted, account_id, add_measure, add_risk, approval, broken, call, complete_draft, events,
-                     make_key, named, new_system, reopen, rows, send, sql, submit, verify)
+from helpers import (KEEPER, accepted, account_id, add_measure, add_risk, approval, approved_system, broken, call,
+                     complete_draft, events, forge, forge_role, give_role, make_key, named, new_key, new_system, reopen,
+                     rows, send, send_result, sql, submit, verify)
 from test_signed_off import approve_by_sql
 
 ROOT = Path(__file__).parent.parent
@@ -490,3 +491,57 @@ def test_a_key_given_as_the_name_of_its_file_is_refused_with_what_to_give(databa
     assert check(kept, export(tmp_path, kept.system), key=saved) == (
         1, "Key 1 is not a public key made by the key command. "
            "Give the key itself, as the key command printed it, not the name of a file.\n")
+
+
+# --- The rebase onto roles and monitoring: the shared check on their events ---------------------
+
+FAIL = 0.5  # below the helpers' pass mark
+
+
+def with_roles_and_a_monitoring_key():
+    """An approved system whose history then holds a role given and removed, and a monitoring key's
+    failing result with the version it opened."""
+    draft = approved_system()
+    assert give_role(draft.system, "nora", "writer")
+    call("POST", f"/systems/{draft.system}/roles/{account_id('nora')}/remove", KEEPER)
+    key = new_key(draft.system)
+    sent = send_result(key, draft.test, value=FAIL)
+    assert (sent.status_code, sent.json().get("outcome")) == (201, "opened_version"), sent.text
+    return draft, key
+
+
+def test_a_history_with_role_and_monitoring_key_events_checks_offline_as_by_the_service(database, tmp_path):
+    """Red if the export leaves out which monitoring key acted: those entries cannot be recomputed."""
+    draft, key = with_roles_and_a_monitoring_key()
+    kept = asked(database, tmp_path, draft.system)
+    history_file = export(tmp_path, draft.system)
+
+    # Fails with what each said: the service's answer, with its count of entries, and the checker's.
+    assert (verify(draft.system), check(kept, history_file)) == (
+        {"ok": True, "events": kept.entries}, (0, matches(kept)))
+    # Fails with every (action, key) the export holds: the role events and the key's own must be there.
+    assert {("role_given", None), ("role_removed", None), ("version_opened", key["id"]),
+            ("run_recorded", key["id"])} <= {(event["action"], event["actor_key"])
+                                             for event in exported(history_file)["events"]}
+
+
+def test_a_key_event_whose_data_is_no_object_is_found_offline_as_by_the_service(database, tmp_path):
+    """Red if the shared check skips an action that changes no version state before reading its data."""
+    draft, key = with_roles_and_a_monitoring_key()
+    kept = asked(database, tmp_path, draft.system)
+    event = forge(database, draft.version, "result_kept", ["not", "an", "object"], key=key)  # chained correctly
+    problem = f"Event {event} could not have happened at that point."
+
+    # Fails with what each said.
+    assert (verify(draft.system), check(kept, export(tmp_path, draft.system))) == (broken(problem), (1, problem + "\n"))
+
+
+def test_a_role_event_roles_rejects_is_found_offline_as_by_the_service(database, tmp_path):
+    """Red if the shared check leaves out roles' verdict on role events."""
+    draft, key = with_roles_and_a_monitoring_key()
+    kept = asked(database, tmp_path, draft.system)
+    event = forge_role(database, draft.system, "alice", "approver", previous_role="writer")  # alice wrote on it
+    problem = f"Event {event} could not have happened at that point."
+
+    # Fails with what each said.
+    assert (verify(draft.system), check(kept, export(tmp_path, draft.system))) == (broken(problem), (1, problem + "\n"))
