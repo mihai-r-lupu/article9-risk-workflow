@@ -69,7 +69,7 @@ Problems were caught before they shipped, among them:
 
 ## Time
 
-From reading the task to publishing this: about 20½ hours elapsed. We worked on it together for about 9 hours; the rest was pauses, mostly the night.
+From reading the task to publishing this: about 20½ hours elapsed. The agents worked for about 9 of them, with me checking in; the rest was pauses, mostly the night. My own time was about 2 hours, mostly reading and deciding, spread over the day.
 - The first build, its review and a round of fixes: about 2½ hours, overnight.
 - A second round of fixes and the designs for the extension: about half an hour, in the morning.
 - Sign-in, its review, and briefing the next four pieces: about 2 hours, in the afternoon.
