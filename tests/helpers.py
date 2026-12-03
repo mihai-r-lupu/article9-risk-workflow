@@ -349,10 +349,12 @@ def call(method, url, actor=None, body=None, roles=True):
 def refused(status, code, method, url, actor=None, body=None, roles=True):
     """A request that must be refused with exactly this status and code."""
     response = send(method, url, actor, body, roles=roles)
-    assert (response.status_code, response.json().get("code")) == (status, code), (
+    answer = response.json()
+    got = answer.get("code") if isinstance(answer, dict) else None  # the role routes answer a list
+    assert (response.status_code, got) == (status, code), (
         f"{method} {url} as {actor}: expected {status} {code}, got {response.status_code} {response.text}"
     )
-    return response.json()
+    return answer
 
 
 def run_body(run_at=None, value=0.9):
