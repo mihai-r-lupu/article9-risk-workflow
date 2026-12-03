@@ -94,7 +94,8 @@ def test_every_closed_route_asks_for_a_live_token(database, credentials):
 
     for method, url in routes:
         response = client.request(method, url, headers=headers)
-        seen = (response.status_code, response.json(), response.headers.get("WWW-Authenticate"))
+        body = response.json() if response.content else None
+        seen = (response.status_code, body, response.headers.get("WWW-Authenticate"))
         assert seen == (401, SIGN_IN_FIRST, "Bearer"), f"{method} {url}: {seen}"
 
 
