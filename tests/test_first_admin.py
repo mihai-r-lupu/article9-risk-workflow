@@ -1,4 +1,4 @@
-"""Sign-in check 7: the first-admin command, run as a person would run it."""
+"""The first-admin command, run as a person would run it: sign-in check 7 and companies check 8."""
 
 import re
 import subprocess
@@ -9,11 +9,12 @@ from pathlib import Path
 import psycopg
 import pytest
 
-from helpers import rows, set_up, sign_in
+from helpers import account, bearer, client, rows, set_up, sign_in, token_of
 from test_concurrency import wait_until_waiting
 
 ROOT = Path(__file__).parent.parent
 REFUSED = "An admin already exists. Nothing was created.\n"
+EMAIL_TAKEN = "An account with this email already exists. Nothing was created.\n"
 CODE_LINE = r"Setup code, shown once, valid until (\d{4}-\d\d-\d\d \d\d:\d\d) UTC: ([A-Za-z0-9_-]{22,})\n"
 
 
@@ -69,7 +70,7 @@ def test_once_an_admin_exists_the_command_creates_nothing(database, chose_a_pass
         assert set_up("alice@example.com", code).status_code == 204
     before = stored(database)
 
-    assert run(company="Other", email=email, name="Mallory") == (1, REFUSED)
+    assert run(email=email, name="Mallory") == (1, REFUSED)
 
     assert (stored(database), companies(database)) == (before, 1)
     if not chose_a_password:
@@ -92,7 +93,7 @@ def test_the_only_admin_without_a_password_gets_a_new_code(database):
     with psycopg.connect(database) as connection:
         connection.execute("UPDATE accounts SET setup_code_expires_at = now() - interval '1 day'")
 
-    status, output = run(company="Ignored", email="ALICE@example.com", name="Ignored")
+    status, output = run(email="ALICE@example.com", name="Ignored")
 
     assert status == 0
     new = code_from(output, REISSUED)
@@ -136,4 +137,58 @@ def test_the_command_refuses_what_a_request_would_refuse(database, asked):
     status, output = run(**asked)
 
     assert (status, output) == (2, "")
+    assert (stored(database), companies(database)) == ([], 0)
+
+
+# --- A company for each customer ---------------------------------------------------------
+
+def test_a_second_company_is_created_with_its_own_admin_and_code(database):
+    """Red if the command refuses every company after the first, or counts another's admins."""
+    code_from(run()[1], CREATED)
+
+    status, output = run(company="Borealis", email="boris@example.com", name="Boris")
+
+    assert status == 0, output
+    code = code_from(output, "Created company Borealis and admin boris@example.com.")
+    assert stored(database)[1] == ("Borealis", "boris@example.com", "Boris", True, True, None)
+    assert companies(database) == 2
+    code_from(run()[1], REISSUED)  # Acme's only admin, though there are two admins in all
+    assert set_up("boris@example.com", code).status_code == 204
+    assert client.get("/me", headers=bearer(token_of("boris@example.com"))).json()["company"] == "Borealis"
+
+
+def test_a_company_is_found_whatever_its_case_and_the_spaces_around_it(database):
+    """Red if " ACME " is taken for a company other than Acme."""
+    code_from(run()[1], CREATED)
+
+    new = code_from(run(company=" ACME ")[1], REISSUED)
+
+    assert set_up("alice@example.com", new).status_code == 204
+    assert run(company="  aCmE", email="mallory@example.com", name="Mallory") == (1, REFUSED)
+    assert (companies(database), len(stored(database))) == (1, 1)
+
+
+@pytest.mark.parametrize("email", ["admin@example.com", " BELLA@example.com "], ids=["an-admins", "anyones"])
+def test_a_new_company_with_an_email_in_use_is_refused(database, email):
+    """Red if a company is left behind, or the command breaks instead of saying why."""
+    account("bella")  # Acme, with its admin and bella
+    before = stored(database)
+
+    assert run(company="Borealis", email=email, name="Boris") == (1, EMAIL_TAKEN)
+
+    assert (stored(database), companies(database)) == (before, 1)
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_without_the_owners_connection_the_command_creates_nothing(database, monkeypatch, value):
+    """Red if the command goes on with the service's connection, or does not say what is missing."""
+    if value is None:
+        monkeypatch.delenv("OWNER_DATABASE_URL")
+    else:
+        monkeypatch.setenv("OWNER_DATABASE_URL", value)
+
+    done = subprocess.run(arguments(), cwd=ROOT, capture_output=True, text=True, timeout=60)
+
+    assert (done.returncode, done.stdout) == (2, ""), (done.returncode, done.stdout, done.stderr)
+    assert "OWNER_DATABASE_URL is not set" in done.stderr, done.stderr
     assert (stored(database), companies(database)) == ([], 0)

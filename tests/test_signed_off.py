@@ -6,6 +6,7 @@ every rule, so that each test breaks exactly one. Check 2's scan of every honest
 `helpers.signed_off_verifies`.
 """
 
+import os
 from datetime import date, datetime, timedelta, timezone
 
 import psycopg
@@ -82,8 +83,10 @@ def raw_event(database, version_id, action, written):
     """Append an event whose data is this text, which the service itself could not write."""
     with psycopg.connect(database) as connection:
         connection.execute(
-            "INSERT INTO events (system_id, version_id, actor, actor_name, action, data, at, previous_hash, hash) "
-            "SELECT system_id, version_id, actor, actor_name, %s, %s::json, now(), hash, 'x' FROM events "
+            "INSERT INTO events (company_id, system_id, version_id, actor, actor_name, action, data, at, "
+            "previous_hash, hash) "
+            "SELECT company_id, system_id, version_id, actor, actor_name, %s, %s::json, now(), hash, 'x' "
+            "FROM events "
             "WHERE version_id = %s ORDER BY id DESC LIMIT 1", [action, written, version_id])
         return connection.execute("SELECT max(id) FROM events").fetchone()[0]
 
@@ -177,7 +180,7 @@ def test_an_approval_late_in_the_utc_day_passes_over_a_connection_ahead_of_utc(d
     """Red if the day of the approval is read in the connection's time zone."""
     draft = in_review()
     options = conninfo_to_dict(database)["options"] + " -c timezone=Etc/GMT-3"  # three hours ahead
-    monkeypatch.setenv("DATABASE_URL", make_conninfo(database, options=options))
+    monkeypatch.setenv("DATABASE_URL", make_conninfo(os.environ["DATABASE_URL"], options=options))
     monkeypatch.setattr(db, "now", lambda: NOON.replace(hour=23, minute=30))
 
     approve(draft.version, next_review_date="2026-03-11")
@@ -191,16 +194,20 @@ def version_without_events(database, system_id, number):
     mallory = account_id("mallory")
     with psycopg.connect(database) as connection:
         return connection.execute(
-            "INSERT INTO versions (system_id, number, reason, intended_purpose, opened_by) "
-            "VALUES (%s, %s, 'incident', 'x', %s) RETURNING id", [system_id, number, mallory]).fetchone()[0]
+            "INSERT INTO versions (company_id, system_id, number, reason, intended_purpose, opened_by) "
+            "SELECT company_id, id, %s, 'incident', 'x', %s FROM systems WHERE id = %s RETURNING id",
+            [number, mallory, system_id]).fetchone()[0]
 
 
 @pytest.mark.parametrize("data", [{}, "x"], ids=["no-number", "not-an-object"])
 @pytest.mark.parametrize("action", ["system_created", "version_opened"])
 def test_an_opening_event_without_its_data_is_reported(database, action, data):
     """Red if the replay does not ask an opening event for its number."""
+    mallory = account_id("mallory")
     with psycopg.connect(database) as connection:
-        system = connection.execute("INSERT INTO systems (name) VALUES ('x') RETURNING id").fetchone()[0]
+        system = connection.execute("INSERT INTO systems (company_id, name) "
+                                    "SELECT company_id, 'x' FROM accounts WHERE id = %s RETURNING id",
+                                    [mallory]).fetchone()[0]
     version = version_without_events(database, system, 1)
     event = forge(database, version, action, data)
 

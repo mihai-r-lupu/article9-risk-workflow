@@ -140,7 +140,8 @@ def require_state(version, state, move):
 
 
 def add(cursor, version, actor, table, action, **values):
-    row = db.insert(cursor, table, **values, changed_by=actor.id)
+    row = content.record_of(
+        db.insert(cursor, table, **values, company_id=version["company_id"], changed_by=actor.id))
     history.record(cursor, version, actor, action, row)
     return content.plain(row)
 
@@ -150,8 +151,8 @@ def change(cursor, version, actor, table, row, values, action):
     values = {name: value for name, value in values.items() if row[name] != value}
     if values:
         row = db.update(cursor, table, row["id"], **values, changed_by=actor.id)
-        history.record(cursor, version, actor, action, row)
-    return content.plain(row)
+        history.record(cursor, version, actor, action, content.record_of(row))
+    return content.plain(content.record_of(row))
 
 
 def changes_requested(cursor, version):
@@ -199,8 +200,8 @@ def require_complete(gaps):
 # --- Systems and versions ----------------------------------------------------------------
 
 @app.get("/systems")
-def list_systems():
-    with db.transaction(snapshot=True) as cursor:
+def list_systems(actor: Actor):
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         versions = defaultdict(list)
         for version in db.many(cursor, "SELECT id, system_id, number, state, reason FROM versions ORDER BY number"):
             versions[version.pop("system_id")].append(version)
@@ -210,10 +211,11 @@ def list_systems():
 
 @app.post("/systems", status_code=201, responses=refusals(400, 401, 403, 422))
 def create_system(body: models.NewSystem, actor: Admin):
-    with db.transaction() as cursor:
-        system = db.insert(cursor, "systems", name=body.name)
+    with db.transaction(actor.company_id) as cursor:
+        system = db.insert(cursor, "systems", company_id=actor.company_id, name=body.name)
         version = db.insert(
-            cursor, "versions", system_id=system["id"], number=1, reason="initial", opened_by=actor.id,
+            cursor, "versions", company_id=system["company_id"], system_id=system["id"], number=1,
+            reason="initial", opened_by=actor.id,
             intended_purpose=body.intended_purpose, text_changed_by=Jsonb({"intended_purpose": actor.id}),
         )
         created = {**body.model_dump(), "number": 1, "reason": "initial"}
@@ -223,7 +225,7 @@ def create_system(body: models.NewSystem, actor: Admin):
 
 @app.post("/systems/{system_id}/versions", status_code=201, responses=CHANGE)
 def reopen(system_id: int, body: models.Reopen, actor: Actor):
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         lock_system(cursor, system_id)
         roles.require(cursor, system_id, actor, "writer")
         if db.one(cursor, "SELECT 1 FROM versions WHERE system_id = %s AND state IN ('draft', 'in_review')",
@@ -233,8 +235,8 @@ def reopen(system_id: int, body: models.Reopen, actor: Actor):
 
 
 @app.get("/versions/{version_id}", responses=refusals(404, 422))
-def read_version(version_id: int):
-    with db.transaction(snapshot=True) as cursor:
+def read_version(version_id: int, actor: Actor):
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         version = db.one(cursor, "SELECT * FROM versions WHERE id = %s", version_id)
         if not version:
             raise not_found("version")
@@ -243,7 +245,7 @@ def read_version(version_id: int):
 
 @app.patch("/versions/{version_id}", responses=CHANGE)
 def change_version(version_id: int, body: models.VersionPatch, actor: Actor):
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         version = locked_version(cursor, "versions", version_id, actor, "writer")
         values = {k: v for k, v in body.model_dump(exclude_unset=True).items() if version[k] != v}
         if values:
@@ -258,7 +260,7 @@ def change_version(version_id: int, body: models.VersionPatch, actor: Actor):
 @app.post("/versions/{version_id}/submit",
           responses=refusals(401, 403, 404, 409, 422, conflict=models.SubmitConflict))
 def submit(version_id: int, actor: Actor):
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         version = locked_version(cursor, "versions", version_id, actor, "writer", draft_only=False)
         require_state(version, "draft", "submitted")
         require_complete(content.gaps(version_id, content.read(cursor, version)))
@@ -269,7 +271,7 @@ def submit(version_id: int, actor: Actor):
 
 @app.post("/versions/{version_id}/request-changes", responses=CHANGE)
 def request_changes(version_id: int, body: models.Reason, actor: Actor):
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         version = locked_version(cursor, "versions", version_id, actor, "approver", draft_only=False)
         require_state(version, "in_review", "sent back")
         return view(cursor, shared.send_back(cursor, version, actor, body.reason))
@@ -289,7 +291,7 @@ def require_accepted(set_aside, acceptances):
 @app.post("/versions/{version_id}/approve",
           responses=refusals(400, 401, 403, 404, 409, 422, conflict=models.ApproveConflict))
 def approve(version_id: int, body: models.Approval, actor: Actor):
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         version = locked_version(cursor, "versions", version_id, actor, "approver", draft_only=False)
         require_state(version, "in_review", "approved")
         current = content.read(cursor, version)
@@ -334,14 +336,14 @@ def approve(version_id: int, body: models.Approval, actor: Actor):
 
 def edit(table, record_id, actor, action, values):
     """Change fields of one record that is already there."""
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         version, row = writable(cursor, table, record_id, actor)
         return change(cursor, version, actor, table, row, values, action)
 
 
 @app.post("/versions/{version_id}/risks", status_code=201, responses=CHANGE)
 def add_risk(version_id: int, body: models.NewRisk, actor: Actor):
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         version = locked_version(cursor, "versions", version_id, actor, "writer")
         return add(cursor, version, actor, "risks", "risk_added", version_id=version_id, **body.model_dump())
 
@@ -368,7 +370,7 @@ def mark_in_scope(risk_id: int, actor: Actor):
 
 @app.post("/risks/{risk_id}/measures", status_code=201, responses=CHANGE)
 def add_measure(risk_id: int, body: models.NewMeasure, actor: Actor):
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         version, _ = writable(cursor, "risks", risk_id, actor)
         return add(cursor, version, actor, "measures", "measure_added", risk_id=risk_id, **body.model_dump())
 
@@ -385,7 +387,7 @@ def withdraw_measure(measure_id: int, body: models.Reason, actor: Actor):
 
 @app.post("/risks/{risk_id}/tests", status_code=201, responses=CHANGE)
 def add_test(risk_id: int, body: models.NewTest, actor: Actor):
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         version, _ = writable(cursor, "risks", risk_id, actor)
         return add(cursor, version, actor, "tests", "test_added",
                    risk_id=risk_id, pass_mark_set_at=db.now(), **body.model_dump())
@@ -393,7 +395,7 @@ def add_test(risk_id: int, body: models.NewTest, actor: Actor):
 
 @app.patch("/tests/{test_id}", responses=CHANGE)
 def change_test(test_id: int, body: models.TestPatch, actor: Actor):
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         version, test = writable(cursor, "tests", test_id, actor)
         values = {k: v for k, v in body.model_dump(exclude_unset=True).items() if test[k] != v}
         if values:
@@ -414,7 +416,7 @@ def withdraw_test(test_id: int, body: models.Reason, actor: Actor):
 
 @app.post("/tests/{test_id}/runs", status_code=201, responses=CHANGE)
 def record_run(test_id: int, body: models.NewRun, actor: Actor):
-    with db.transaction() as cursor:
+    with db.transaction(actor.company_id) as cursor:
         version, test = writable(cursor, "tests", test_id, actor)
         received = db.now()
         shared.check_run(cursor, test, body.run_at, received)
@@ -424,9 +426,9 @@ def record_run(test_id: int, body: models.NewRun, actor: Actor):
 # --- Reviews due and history -------------------------------------------------------------
 
 @app.get("/reviews/due")
-def reviews_due():
+def reviews_due(actor: Actor):
     """Open versions a monitoring key opened, until approved; then approved versions due by date."""
-    with db.transaction(snapshot=True) as cursor:
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         opened = db.many(
             cursor,
             "SELECT s.id AS system_id, s.name, v.id AS version_id, v.number, NULL::date AS next_review_date, "
@@ -446,15 +448,15 @@ def reviews_due():
 
 
 @app.get("/systems/{system_id}/events", responses=refusals(404, 422))
-def list_events(system_id: int):
-    with db.transaction(snapshot=True) as cursor:
+def list_events(system_id: int, actor: Actor):
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         require_system(cursor, system_id)
         return content.plain(db.many(cursor, "SELECT * FROM events WHERE system_id = %s ORDER BY id", system_id))
 
 
 @app.get("/systems/{system_id}/history/verify", responses=refusals(404, 422))
-def verify_history(system_id: int):
-    with db.transaction(snapshot=True) as cursor:
+def verify_history(system_id: int, actor: Actor):
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         require_system(cursor, system_id)
         return history.verify(cursor, system_id)
 

@@ -8,7 +8,8 @@ from psycopg.types.json import Json
 from . import content, db, roles, signoff
 
 START = "0" * 64  # the "previous hash" of a system's first event
-HASHED = ("system_id", "version_id", "actor", "actor_key", "actor_name", "action", "data", "at", "previous_hash")
+HASHED = ("company_id", "system_id", "version_id", "actor", "actor_key", "actor_name", "action", "data",
+          "at", "previous_hash")
 # Every stored field of an event: its id, what its hash covers, and the hash.
 FIELDS = ("id", *HASHED, "hash")
 APPROVAL_FIELDS = (
@@ -53,6 +54,7 @@ def record(cursor, version, actor, action, data) -> None:
         cursor, "SELECT hash FROM events WHERE system_id = %s ORDER BY id DESC LIMIT 1", version["system_id"]
     )
     event = {
+        "company_id": version["company_id"],
         "system_id": version["system_id"],
         "version_id": version["id"],
         "actor": account,

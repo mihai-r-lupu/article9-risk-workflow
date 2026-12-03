@@ -37,7 +37,8 @@ def open_version(cursor, system_id, reason, actor):
     authors = {name: who for name, who in source["text_changed_by"].items() if name in COPIED_TEXTS}
     account, key = history.by(actor)
     version = db.insert(
-        cursor, "versions", system_id=system_id, number=source["number"] + 1, reason=reason,
+        cursor, "versions", company_id=source["company_id"], system_id=system_id,
+        number=source["number"] + 1, reason=reason,
         opened_by=account, opened_by_key=key, text_changed_by=Jsonb(authors),
         **{name: source[name] for name in COPIED_TEXTS},
     )
@@ -93,8 +94,9 @@ def check_run(cursor, test, run_at, received):
 def add_run(cursor, version, actor, test, value, run_at, evidence, received):
     """A checked run, recorded by the account that typed it or sent by a key, as the answer shows it."""
     account, key = history.by(actor)
-    run = db.insert(cursor, "runs", test_id=test["id"], value=value, run_at=run_at, evidence=evidence,
-                    recorded_by=account, sent_by=key, sent_by_name=None if key is None else actor.name,
-                    recorded_at=received)
+    run = content.record_of(db.insert(
+        cursor, "runs", company_id=version["company_id"], test_id=test["id"], value=value, run_at=run_at,
+        evidence=evidence, recorded_by=account, sent_by=key,
+        sent_by_name=None if key is None else actor.name, recorded_at=received))
     history.record(cursor, version, actor, "run_recorded", run)
     return content.plain({**content.sent(run), "passed": content.passes(test, run["value"])})

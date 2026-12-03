@@ -122,7 +122,8 @@ def test_the_database_refuses_a_second_approved_or_open_version(database, existi
     with psycopg.connect(database) as connection:
         with pytest.raises(psycopg.errors.UniqueViolation) as refusal:
             connection.execute(
-                "INSERT INTO versions (system_id, number, state, reason, intended_purpose, opened_by) "
-                "VALUES (%s, 2, %s, 'incident', 'x', %s)", [system, second, account_id("mallory")])
+                "INSERT INTO versions (company_id, system_id, number, state, reason, intended_purpose, opened_by) "
+                "SELECT company_id, id, 2, %s, 'incident', 'x', %s FROM systems WHERE id = %s",
+                [second, account_id("mallory"), system])
 
     assert refusal.value.diag.constraint_name == index

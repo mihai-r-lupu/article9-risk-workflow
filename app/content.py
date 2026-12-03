@@ -46,6 +46,11 @@ def incident(row) -> dict:
     return sent({name: row[name] for name in INCIDENT})
 
 
+def record_of(row) -> dict:
+    """A stored record as answers and the history carry it: its company is not part of what it says."""
+    return {name: value for name, value in row.items() if name != "company_id"}
+
+
 def passes(test, value) -> bool:
     return value >= test["threshold"] if test["comparator"] == ">=" else value <= test["threshold"]
 
@@ -73,6 +78,9 @@ def read(cursor, version) -> dict:
         version["id"],
     )
     incidents = db.many(cursor, "SELECT * FROM incidents WHERE version_id = %s ORDER BY id", version["id"])
+
+    for row in (*risks, *measures, *tests, *runs):
+        del row["company_id"]
 
     runs_of, measures_of, tests_of = defaultdict(list), defaultdict(list), defaultdict(list)
     for run in runs:
