@@ -40,6 +40,8 @@ class AsStored(JSONResponse):
 
 @asynccontextmanager
 async def lifespan(app):
+    """Both before the first request, the database login first."""
+    db.check_login()
     receipt.start()  # the signing key, read once
     yield
 

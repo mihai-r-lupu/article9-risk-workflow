@@ -9,6 +9,36 @@ from psycopg import sql
 from psycopg.rows import dict_row
 
 
+SEES_EVERY_COMPANY = ("The service's database login could see every company's data: it {}. "
+                      "Start it with the service's own login, as README \"Run it\" shows.")
+LOGIN_UNCHECKED = "The service could not connect to the database in DATABASE_URL to check its login."
+# What the login is or can act as: itself and every role it is a member of, directly or through
+# others, however the membership was given, since it could switch to any of them.
+STANDING = """
+    WITH acts AS (SELECT oid, rolsuper, rolbypassrls FROM pg_roles WHERE pg_has_role(session_user, oid, 'MEMBER'))
+    SELECT bool_or(rolsuper), bool_or(rolbypassrls),
+           EXISTS (SELECT 1 FROM pg_class WHERE relrowsecurity AND relowner IN (SELECT oid FROM acts))
+    FROM acts
+"""
+
+
+def check_login() -> None:
+    """Raises unless the database's rules bind the login in DATABASE_URL."""
+    url = os.environ.get("DATABASE_URL")
+    if not url:  # psycopg would connect wherever libpq's defaults say
+        raise RuntimeError(LOGIN_UNCHECKED)
+    try:
+        with psycopg.connect(url) as connection:
+            superuser, skips, owns = connection.execute(STANDING).fetchone()
+    except Exception:  # nothing of it is shown: the driver's own words can hold the password
+        raise RuntimeError(LOGIN_UNCHECKED) from None
+    for holds, reason in ((superuser, "is, or can act as, a superuser"),
+                          (skips, "can skip row security, or can act as a role that can"),
+                          (owns, "owns the tables or can act as their owner")):
+        if holds:
+            raise RuntimeError(SEES_EVERY_COMPANY.format(reason))
+
+
 def now() -> datetime:
     """The server's clock: every time the service stamps or compares comes from here."""
     return datetime.now(timezone.utc)

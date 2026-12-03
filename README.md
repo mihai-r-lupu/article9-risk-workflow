@@ -243,6 +243,9 @@ who sign it off is our design choice.
   through these rules; the tests' own SQL runs as the owner. One test fails if any table lacks its
   rule, if any link could join two companies, or if the service's user could skip the rules,
   delete a row or change the history.
+- The service refuses to start if its database login, or a role it can act as, could see past
+  these rules: a superuser, a role that can skip row security, or the tables' owner. It checks when
+  it starts, not afterwards.
 
 ### Gaps that block submission
 
