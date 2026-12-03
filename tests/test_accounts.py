@@ -34,7 +34,8 @@ def listed():
 
 def failed_setup(email, code, password="another passphrase entirely"):
     response = set_up(email, code, password)
-    assert (response.status_code, response.json()) == (401, SETUP_FAILED), f"{response.status_code} {response.text}"
+    body = response.json() if response.content else None
+    assert (response.status_code, body) == (401, SETUP_FAILED), f"setup answered {response.status_code} {body}"
 
 
 # --- Check 6: setup codes ----------------------------------------------------------------
@@ -264,7 +265,7 @@ def test_every_signed_in_account_reads_its_own_and_its_companys():
 
     mine = call("GET", "/me", "alice")
 
-    assert (mine["id"], mine["email"], mine["name"], mine["admin"], mine["company"]) == (
+    assert (mine["id"], mine["email"], mine["name"], mine["admin"], mine.get("company")) == (
         who["id"], who["email"], "alice", False, "Acme")
     assert who["id"] in [entry["id"] for entry in call("GET", "/accounts", "alice")]
 

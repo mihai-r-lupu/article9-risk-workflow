@@ -252,7 +252,8 @@ def test_a_common_password_is_refused_at_setup_and_leaves_the_code_usable(passwo
 
     response = set_up(created["email"], created["setup_code"], password)
 
-    assert (response.status_code, response.json()) == (422, COMMON)
+    body = response.json() if response.content else None
+    assert (response.status_code, body) == (422, COMMON), f"setup answered {response.status_code} {body}"
     assert set_up(created["email"], created["setup_code"]).status_code == 204
 
 
