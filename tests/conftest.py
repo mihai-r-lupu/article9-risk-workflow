@@ -62,6 +62,16 @@ def service_password(server_url):
     return password
 
 
+@pytest.fixture(scope="session", autouse=True)
+def started(server_url, service_password):
+    """The service's start-up, run once for the whole suite before the first request, under the
+    tests' own service login: the app's client stays entered until the last test."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("DATABASE_URL", make_conninfo(server_url, user=SERVICE_LOGIN, password=service_password))
+        with helpers.client:
+            yield
+
+
 @pytest.fixture(autouse=True)
 def database(server_url, service_password, monkeypatch):
     """Empty tables for each test, in a PostgreSQL schema of its own. Gives the owner's URL."""
