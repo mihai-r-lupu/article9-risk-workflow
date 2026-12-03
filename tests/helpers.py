@@ -346,8 +346,9 @@ ROUTES = {
 
 
 def database_rows(query, *params):
-    """Read the test's database directly: the helpers' own bookkeeping, never a test's assertion."""
-    with psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row) as connection:
+    """Read the test's database directly, as the owner: the helpers' own bookkeeping, never a test's
+    assertion."""
+    with psycopg.connect(os.environ["OWNER_DATABASE_URL"], row_factory=dict_row) as connection:
         return connection.execute(query, params).fetchall()
 
 
@@ -648,7 +649,8 @@ def forge(database, version_id, action, data, system_id=None, actor="mallory", g
     with psycopg.connect(database, row_factory=dict_row) as connection:
         cursor = connection.cursor()
         if version_id is None:
-            version = {"id": None, "system_id": system_id}
+            company = cursor.execute("SELECT company_id FROM systems WHERE id = %s", [system_id]).fetchone()
+            version = {"id": None, "system_id": system_id, **company}
         else:
             version = cursor.execute("SELECT * FROM versions WHERE id = %s", [version_id]).fetchone()
             version["system_id"] = system_id or version["system_id"]

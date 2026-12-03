@@ -22,18 +22,6 @@ SCHEMA = (Path(__file__).parent.parent / "schema.sql").read_text()
 SERVICE_LOGIN = "art9_test_service"  # it stays behind on a server that was given
 
 
-@pytest.fixture(scope="session", autouse=True)
-def started(tmp_path_factory):
-    """The service's start-up, run once for the whole suite before the first request, with a key
-    the key command made. The key is held by the app's module, so every client signs with it."""
-    path = tmp_path_factory.mktemp("receipt") / "service.key"
-    helpers.make_key("art9.test", path)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setenv("RECEIPT_KEY_FILE", str(path))
-        with helpers.client:
-            yield path
-
-
 @pytest.fixture(scope="session")
 def server_url():
     """A superuser's connection to the server the tests use."""
@@ -70,13 +58,17 @@ def service_password(server_url):
 
 
 @pytest.fixture(scope="session", autouse=True)
-def started(server_url, service_password):
-    """The service's start-up, run once for the whole suite before the first request, under the
-    tests' own service login: the app's client stays entered until the last test."""
+def started(tmp_path_factory, server_url, service_password):
+    """The service's start-up, run once for the whole suite before the first request: under the
+    tests' own service login, with a key the key command made. The app's client stays entered until
+    the last test, and the key is held by the app's module, so every client signs with it."""
+    path = tmp_path_factory.mktemp("receipt") / "service.key"
+    helpers.make_key("art9.test", path)
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("DATABASE_URL", make_conninfo(server_url, user=SERVICE_LOGIN, password=service_password))
+        patch.setenv("RECEIPT_KEY_FILE", str(path))
         with helpers.client:
-            yield
+            yield path
 
 
 @pytest.fixture(autouse=True)

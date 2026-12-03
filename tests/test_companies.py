@@ -15,11 +15,19 @@ from psycopg.types.json import Jsonb
 from app import accounts, db, sign_in as service_sign_in
 from app.main import app
 from helpers import (ACCOUNTS, MEASURE, NOTES, RISK, TEST, accepted, add_measure, add_risk, add_run, add_test,
-                     bearer, broken, call, client, code_in, command, ready, reopen, rows, run_body, send,
-                     sign_in, submit, tomorrow)
+                     bearer, broken, call, client, code_in, command, keyed, new_key, ready, result_body, rows,
+                     run_body, send, send_incident, send_result, sign_in, submit, tomorrow)
 
-COMPANY_TABLES = ("accounts", "tokens", "systems", "versions", "risks", "measures", "tests", "runs", "events")
+COMPANY_TABLES = ("accounts", "tokens", "systems", "versions", "risks", "measures", "tests", "runs", "events",
+                  "monitoring_keys", "incidents", "monitoring_sends")
 SECRET = ("password_hash", "setup_code_hash", "digest")
+
+
+class Secret(str):
+    """A monitoring key pytest does not print."""
+
+    def __repr__(self):
+        return "'<hidden>'"
 
 
 def veiled(row):
@@ -32,7 +40,8 @@ def veiled(row):
 
 def build(marker, threshold, value):
     """A company whose every name, text and test number is its own, with one system that holds every
-    kind of record: an approved version 1 and an open draft 2 copied from it."""
+    kind of record: an approved version 1, and an open draft 2 that an incident sent with the
+    system's monitoring key opened, with a run typed by a person and one sent with the key."""
     admin, writer, approver = (f"{marker}-{who}" for who in ("admin", "writer", "approver"))
     said = command("--company", f"{marker} Ltd", "--email", f"{admin}@example.com", "--name", admin)[1]
     ACCOUNTS[admin] = ready(f"{admin}@example.com", code_in(said))
@@ -40,9 +49,13 @@ def build(marker, threshold, value):
         made = call("POST", "/accounts", admin, {"email": f"{who}@example.com", "name": who, "admin": False})
         ACCOUNTS[who] = ready(made["email"], made["setup_code"], made["id"])
 
-    system = call("POST", "/systems", writer,
+    system = call("POST", "/systems", admin,
                   {"name": f"{marker} system", "intended_purpose": f"{marker} purpose"})
     first = system["version"]["id"]
+    for who, role in ((writer, "writer"), (approver, "approver")):  # the helpers' own admin is Acme's
+        call("POST", f"/systems/{system['id']}/roles", admin, {"account_id": ACCOUNTS[who]["id"], "role": role})
+    monitor = new_key(system["id"], f"{marker} monitor", admin=admin)
+    monitor["key"] = Secret(monitor["key"])
     call("PATCH", f"/versions/{first}", writer, {name: f"{marker} {name}" for name in NOTES})
     risk = add_risk(first, writer, hazard=f"{marker} hazard", rationale=f"{marker} rationale")
     add_measure(risk, writer, description=f"{marker} measure")
@@ -56,9 +69,13 @@ def build(marker, threshold, value):
         "overall_residual_judgement": f"{marker} judgement", "overall_residual_acceptable": True,
         "next_review_date": tomorrow(),
         "accepted_set_aside": accepted(("withdrawn_measure", dropped), reason=f"{marker} acceptance")})
-    draft = reopen(system["id"], writer)["id"]
+    incident = send_incident(monitor, f"{marker} incident", f"{marker} incident id")
+    assert incident.status_code == 201, incident.text
+    draft = incident.json()["version"]["id"]
     copied = call("GET", f"/versions/{draft}", writer)["content"]["risks"][0]
     add_run(copied["tests"][0]["id"], writer, value=value, evidence=f"{marker} second evidence")
+    result = send_result(monitor, copied["tests"][0]["id"], value=value, result_id=f"{marker} result id")
+    assert result.status_code == 201, result.text
     (company,), = rows(os.environ["OWNER_DATABASE_URL"], "SELECT company_id FROM accounts WHERE id = %s",
                        ACCOUNTS[admin]["id"])
     return {
@@ -66,7 +83,7 @@ def build(marker, threshold, value):
         "approver": approver, "company": company, "account": ACCOUNTS[approver]["id"],
         "accounts": [ACCOUNTS[who]["id"] for who in (admin, writer, approver)], "system": system["id"],
         "approved": first, "version": draft, "risk": copied["id"], "measure": copied["measures"][0]["id"],
-        "test": copied["tests"][0]["id"],
+        "test": copied["tests"][0]["id"], "monitor": monitor, "key": monitor["id"],
     }
 
 
@@ -77,11 +94,12 @@ def two_companies():
 @pytest.fixture
 def no_answer_crosses(monkeypatch):
     """Red if any answer to one company's account carries the other's names, emails, texts or numbers."""
-    marks = {}
+    marks, monitors = {}, {}
 
     def scan(response):
         token = response.request.headers.get("Authorization", "").removeprefix("Bearer ")
-        asker = next((name for name, account in ACCOUNTS.items() if account["token"] == token), None)
+        asker = monitors.get(token) or next(
+            (name for name, account in ACCOUNTS.items() if account["token"] == token), None)
         if asker is None:
             return
         response.read()
@@ -92,7 +110,11 @@ def no_answer_crosses(monkeypatch):
                                   f"answered {response.status_code} with {found} of {marker}"
 
     monkeypatch.setitem(client.event_hooks, "response", [*client.event_hooks["response"], scan])
-    return lambda *companies: marks.update({c["marker"]: c["numbers"] for c in companies})
+    def watch(*companies):
+        marks.update({c["marker"]: c["numbers"] for c in companies})
+        monitors.update({c["monitor"]["key"]: c["monitor"]["name"] for c in companies})
+
+    return watch
 
 
 # --- Check 2: the catalog ----------------------------------------------------------------
@@ -102,10 +124,12 @@ RIGHTS = {
     **dict.fromkeys(COMPANY_TABLES, {"SELECT", "INSERT", "UPDATE"}),
     "events": {"SELECT", "INSERT"},
     "companies": {"SELECT", "UPDATE"},
+    "receipt_keys": {"SELECT", "INSERT"},
 }
-NO_COMPANY_DATA = {}  # a table the service may reach that needs no company rule, and why. None so far.
+# A table the service may reach that needs no company rule, and why.
+NO_COMPANY_DATA = {"receipt_keys": "the service's public signing keys: no company's data, read by all"}
 LOOKUPS = {"token_account", "end_token", "sign_in_account", "setup_possible", "redeem_setup",
-           "failures_of", "record_failure"}
+           "failures_of", "record_failure", "monitoring_key"}
 RULE = "({} = (NULLIF(current_setting('app.company'::text, true), ''::text))::bigint)"
 
 
@@ -211,7 +235,8 @@ def test_every_table_has_its_rule_and_the_service_cannot_get_round_it(database):
 
 # --- Check 3: through the service --------------------------------------------------------
 
-# Every route that takes an id: what the id names, and a body its checks accept.
+UNKNOWN = 999999
+# Every route that takes an id: what each id names, and a body its checks accept.
 BY_ID = {
     ("POST", "/accounts/{account_id}/setup-code"): ("account", None),
     ("POST", "/accounts/{account_id}/disable"): ("account", None),
@@ -237,8 +262,15 @@ BY_ID = {
     ("PATCH", "/tests/{test_id}"): ("test", {"threshold": 0.1}),
     ("POST", "/tests/{test_id}/withdraw"): ("test", {"reason": "changed"}),
     ("POST", "/tests/{test_id}/runs"): ("test", run_body()),
+    ("GET", "/systems/{system_id}/roles"): ("system", None),
+    ("POST", "/systems/{system_id}/roles"): ("system", {"account_id": UNKNOWN, "role": "writer"}),
+    ("POST", "/systems/{system_id}/roles/{account_id}/remove"): (("system", "account"), None),
+    ("GET", "/systems/{system_id}/monitoring-keys"): ("system", None),
+    ("POST", "/systems/{system_id}/monitoring-keys"): ("system", {"name": "changed", "days": 30}),
+    ("POST", "/monitoring-keys/{key_id}/revoke"): ("key", None),
+    ("GET", "/systems/{system_id}/receipt"): ("system", None),
+    ("GET", "/systems/{system_id}/export"): ("system", None),
 }
-UNKNOWN = 999999
 
 
 def naming(company):
@@ -247,11 +279,11 @@ def naming(company):
 
 
 def stored(database):
-    """Every row of every table of a company's data, but for when a token was last used."""
+    """Every row of every table the service may write, but for when a token was last used."""
     with psycopg.connect(database) as owner:
         return {table: sorted(json.dumps(veiled(row), sort_keys=True) for row, in
                               owner.execute(f"SELECT to_jsonb(t) - 'last_used_at' FROM {table} t"))
-                for table in ("companies", *COMPANY_TABLES)}
+                for table in ("companies", "receipt_keys", *COMPANY_TABLES)}
 
 
 def history_of(company):
@@ -270,18 +302,68 @@ def test_another_companys_record_answers_like_one_that_is_not_there(database, no
     before = stored(database)
 
     for (method, path), (kind, body) in BY_ID.items():
-        def ask(record_id):
-            url = re.sub(r"\{[^}]+\}", str(record_id), path)
-            response = send(method, url, ours["admin"], body, **naming(theirs))
+        kinds = kind if isinstance(kind, tuple) else (kind,)
+
+        def ask(*ids):
+            url = re.sub(r"\{[^}]+\}", lambda _, rest=iter(ids): str(next(rest)), path)
+            response = send(method, url, ours["admin"], body, roles=False, **naming(theirs))
             return response.status_code, response.json() if response.content else None
 
-        seen, unknown = ask(theirs[kind]), ask(UNKNOWN)
+        seen, unknown = ask(*(theirs[each] for each in kinds)), ask(*(UNKNOWN for _ in kinds))
         assert seen == unknown and seen[0] == 404, (
-            f"{method} {path} with the other company's {kind}: {seen}; with an unknown id: {unknown}")
+            f"{method} {path} with the other company's {kinds}: {seen}; with an unknown id: {unknown}")
 
     after = stored(database)
     assert after == before, "a refused request changed something"
     assert history_of(theirs) == their_history
+
+
+@pytest.mark.parametrize("change", ["give", "remove"])
+def test_a_role_is_never_given_to_or_taken_from_another_companys_account(database, no_answer_crosses, change):
+    """Red if a role event can name another company's account: it is kept in the event's data, which
+    no link of the database covers."""
+    ours, theirs = two_companies()
+    no_answer_crosses(ours, theirs)
+    before = stored(database)
+
+    def ask(account_id):
+        url, body = {"give": (f"/systems/{ours['system']}/roles", {"account_id": account_id, "role": "writer"}),
+                     "remove": (f"/systems/{ours['system']}/roles/{account_id}/remove", None)}[change]
+        response = send("POST", url, ours["admin"], body, **naming(theirs))
+        return response.status_code, response.json()
+
+    seen, unknown = ask(theirs["account"]), ask(UNKNOWN)
+
+    assert seen == unknown and seen[0] == 404, (
+        f"{change} with the other company's account: {seen}; with an unknown one: {unknown}")
+    after = stored(database)
+    assert after == before, "a refused request changed something"
+
+
+def test_a_monitoring_key_reaches_its_own_companys_system_only(database, no_answer_crosses):
+    """Red if a send reaches another company's test, or a request can say whose the key is."""
+    ours, theirs = two_companies()
+    no_answer_crosses(ours, theirs)
+    before = stored(database)
+    as_ours = naming(theirs)
+    as_ours["headers"] = {**as_ours["headers"], **keyed(ours["monitor"])}
+
+    def ask(test):
+        response = send("POST", "/monitoring/results", None, result_body(test), **as_ours)
+        return response.status_code, response.json()
+
+    seen, unknown = ask(theirs["test"]), ask(UNKNOWN)
+
+    assert seen == unknown and seen[0] == 404, (
+        f"a result for the other company's test: {seen}; for an unknown one: {unknown}")
+    after = stored(database)
+    assert after == before, "a refused send changed something"
+
+    sent = send("POST", "/monitoring/incidents", None,
+                {"summary": "canary-a more", "incident_id": "canary-a more"}, **as_ours)
+    assert sent.status_code == 201, sent.text
+    written = rows(database, "SELECT company_id, version_id FROM incidents WHERE id = %s", sent.json()["id"])
+    assert written == [(ours["company"], ours["version"])], "the incident went where the request said"
 
 
 def test_a_request_cannot_name_the_company_it_writes_to(database, no_answer_crosses):
@@ -314,15 +396,22 @@ def test_the_lists_show_only_the_askers_company(database, no_answer_crosses):
         owner.execute("UPDATE versions SET next_review_date = (now() AT TIME ZONE 'UTC')::date - 1 "
                       "WHERE state = 'approved'")
 
+    signing_keys = []
     for company in (ours, theirs):
-        who = company["writer"]
-        assert [system["id"] for system in call("GET", "/systems", who)] == [company["system"]]
-        assert [due["system_id"] for due in call("GET", "/reviews/due", who)] == [company["system"]]
+        who, system = company["writer"], company["system"]
+        assert [each["id"] for each in call("GET", "/systems", who)] == [system]
+        due = [(each["system_id"], each["due"]) for each in call("GET", "/reviews/due", who)]
+        assert due == [(system, "monitoring"), (system, "review_date")]
         assert [account["id"] for account in call("GET", "/accounts", who)] == company["accounts"]
         assert call("GET", "/me", who)["company"] == f"{company['marker']} Ltd"
+        assert [key["id"] for key in call("GET", f"/systems/{system}/monitoring-keys", who)] == [company["key"]]
+        assert [held["account_id"] for held in call("GET", f"/systems/{system}/roles", who)] == company["accounts"][1:]
         for url in (f"/versions/{company['approved']}", f"/versions/{company['version']}",
-                    f"/systems/{company['system']}/events"):
+                    f"/systems/{system}/events", f"/systems/{system}/receipt", f"/systems/{system}/export"):
             call("GET", url, who)  # read only for the scan of what the answer carries
+        signing_keys.append(call("GET", "/receipt-keys", who))
+    # The service's public signing keys are no company's: each reads the same list.
+    assert signing_keys[0] == signing_keys[1] and signing_keys[0][0]["first_signed_at"], signing_keys
 
 
 def test_an_email_another_company_uses_is_still_reported_as_taken(database):
@@ -350,6 +439,11 @@ CROSSING = {
         "VALUES (%(company)s, %(their_version)s, 'x', 'health', 'intended_use', %(account)s)",
     "their-account-as-approver":
         "UPDATE versions SET approved_by = %(their_account)s WHERE id = %(version)s",
+    "a-monitoring-key-for-their-system":
+        "INSERT INTO monitoring_keys (company_id, system_id, name, digest, created_by, created_at, expires_at) "
+        "VALUES (%(company)s, %(their_system)s, 'x', 'x', %(account)s, now(), now())",
+    "their-key-as-a-versions-opener":
+        "UPDATE versions SET opened_by_key = %(their_key)s WHERE id = %(version)s",
 }
 
 
@@ -358,7 +452,7 @@ def test_the_database_refuses_a_link_across_companies_even_to_a_superuser(databa
     """Red if that link no longer matches the two records' companies."""
     ours, theirs = two_companies()
     wanted = {**{name: ours[name] for name in ("company", "account", "version")},
-              **{f"their_{name}": theirs[name] for name in ("system", "version", "account")}}
+              **{f"their_{name}": theirs[name] for name in ("system", "version", "account", "key")}}
 
     with psycopg.connect(database) as owner:
         with pytest.raises(psycopg.errors.ForeignKeyViolation):
@@ -374,6 +468,8 @@ WHOLE_SYSTEM = {
     "systems": "id = %(system)s", "versions": "system_id = %(system)s",
     "risks": f"version_id IN ({OF_VERSIONS})", "measures": f"risk_id IN ({OF_RISKS})",
     "tests": f"risk_id IN ({OF_RISKS})", "runs": f"test_id IN ({OF_TESTS})", "events": "system_id = %(system)s",
+    "monitoring_keys": "system_id = %(system)s", "incidents": f"version_id IN ({OF_VERSIONS})",
+    "monitoring_sends": "system_id = %(system)s",
 }
 
 
@@ -490,6 +586,18 @@ def test_each_lookup_before_a_company_reaches_its_own_keys_row_only(database):
         assert after == before, "end_token changed another token"
         ended = rows(database, "SELECT ended_at FROM tokens WHERE digest = %s", digest)
         assert ended == [(now,)], "end_token did not end the token it was given"
+
+        monitor = accounts.digest(theirs["monitor"]["key"])
+        columns, found = ask("SELECT * FROM monitoring_key(%s, %s)", monitor, now)
+        assert columns == ["key_id", "system_id", "name", "company_id"]
+        assert found == [(theirs["key"], theirs["system"], "canary-b monitor", theirs["company"])]
+        for why, wrong in (("an unknown key", (accounts.digest("unknown"), now)),
+                           ("a key past its end", (monitor, now + timedelta(days=31)))):
+            count = len(ask("SELECT * FROM monitoring_key(%s, %s)", *wrong)[1])
+            assert count == 0, f"monitoring_key answers {why} with {count} rows"
+        call("POST", f"/monitoring-keys/{theirs['key']}/revoke", theirs["admin"])
+        count = len(ask("SELECT * FROM monitoring_key(%s, %s)", monitor, db.now())[1])
+        assert count == 0, f"monitoring_key answers a revoked key with {count} rows"
 
 
 def test_a_sign_in_sent_with_another_companys_token_ends_it(database):

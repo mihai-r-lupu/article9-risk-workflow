@@ -108,8 +108,8 @@ def rewrite(database, system, entry):
     """Entry `entry` (counted from 1) says another name, and it and every later entry get fresh hashes."""
     with guard_dropped(database) as connection:
         found = connection.execute(
-            "SELECT id, system_id, version_id, actor, actor_key, actor_name, action, data::text AS data, at, "
-            "previous_hash, hash FROM events WHERE system_id = %s ORDER BY id", [system]).fetchall()
+            "SELECT id, company_id, system_id, version_id, actor, actor_key, actor_name, action, data::text AS data, "
+            "at, previous_hash, hash FROM events WHERE system_id = %s ORDER BY id", [system]).fetchall()
         previous = found[entry - 2]["hash"] if entry > 1 else history.START
         for number, row in enumerate(found[entry - 1:], start=entry):
             event = {**row, "data": json.loads(row["data"]), "previous_hash": previous}
@@ -235,6 +235,19 @@ def test_a_receipt_for_another_service_system_or_company_is_refused(database, tm
     # Fails with the exit code and what the checker printed.
     assert check(kept, export(tmp_path, kept.system)) == (
         1, problem.format(system=kept.system, company=kept.company) + "\n")
+
+
+def test_the_company_is_read_from_the_entries_not_from_the_exports_own_field(database, tmp_path, started):
+    """Red if the checker compares the export's company field, which no hash covers."""
+    kept = signed_variant(tmp_path, keep(database, tmp_path), started, "\ncompany ", "\ncompany 9")
+    history_file = export(tmp_path, kept.system)
+    exported = json.loads(history_file.read_bytes())
+    exported["company_id"] = int(f"9{kept.company}")  # now it says what the receipt says
+    history_file.write_text(json.dumps(exported))
+
+    # Fails with the exit code and what the checker printed.
+    assert check(kept, history_file) == (
+        1, f"The receipt is for company 9{kept.company}; the history is of company {kept.company}.\n")
 
 
 def test_an_approval_forged_against_the_sign_off_rules_is_found_offline(database, tmp_path):

@@ -700,15 +700,17 @@ def test_the_database_refuses_a_row_by_both_an_account_and_a_key_or_by_neither(d
     draft = complete_draft()
     key = new_key(draft.system)
     account, key_id, name = (account_id("alice"), key["id"], "x") if who == "both" else (None, None, None)
+    company = rows(database, "SELECT company_id FROM systems WHERE id = %s", draft.system)[0][0]
     statements = {
-        "events": ("INSERT INTO events (system_id, version_id, actor, actor_key, actor_name, action, data, at, "
-                   "previous_hash, hash) VALUES (%s, %s, %s, %s, 'x', 'run_recorded', '{}', now(), 'x', 'x')",
-                   [draft.system, draft.version, account, key_id]),
-        "runs": ("INSERT INTO runs (test_id, value, run_at, evidence, recorded_by, sent_by, sent_by_name, "
-                 "recorded_at) VALUES (%s, 0.9, now(), 'e', %s, %s, %s, now())", [draft.test, account, key_id, name]),
-        "versions": ("INSERT INTO versions (system_id, number, state, reason, intended_purpose, opened_by, "
-                     "opened_by_key) VALUES (%s, 2, 'superseded', 'incident', 'x', %s, %s)",
-                     [draft.system, account, key_id]),
+        "events": ("INSERT INTO events (company_id, system_id, version_id, actor, actor_key, actor_name, action, "
+                   "data, at, previous_hash, hash) VALUES (%s, %s, %s, %s, %s, 'x', 'run_recorded', '{}', now(), "
+                   "'x', 'x')", [company, draft.system, draft.version, account, key_id]),
+        "runs": ("INSERT INTO runs (company_id, test_id, value, run_at, evidence, recorded_by, sent_by, "
+                 "sent_by_name, recorded_at) VALUES (%s, %s, 0.9, now(), 'e', %s, %s, %s, now())",
+                 [company, draft.test, account, key_id, name]),
+        "versions": ("INSERT INTO versions (company_id, system_id, number, state, reason, intended_purpose, "
+                     "opened_by, opened_by_key) VALUES (%s, %s, 2, 'superseded', 'incident', 'x', %s, %s)",
+                     [company, draft.system, account, key_id]),
     }
 
     with psycopg.connect(database) as connection:
