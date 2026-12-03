@@ -87,7 +87,8 @@ test creates a schema of its own and drops it afterwards. Without it they start 
 
 Every refusal has the shape `{"code": …, "message": …}`; a refused submit or approval for
 incompleteness also lists `gaps`, and a refused approval for set-aside items lists `missing`.
-Statuses: 401 no name, 403 the approver worked on the version, 404 unknown record,
+Statuses: 400 the body is not UTF-8 text or is nested too deeply, 401 no name,
+403 the approver worked on the version, 404 unknown record,
 409 not allowed as things stand, 422 invalid input.
 
 ## Rules
@@ -184,18 +185,23 @@ Each rule either quotes the words of Article 9 it serves, or says that it is our
   version: withdrawn records, risks marked outside Article 9 scope, pass marks changed from the
   earlier version, failed results that no longer count, and results repeated from an earlier
   version. Our design choice, not required by Article 9.
+- A withdrawn test's entry shows its pass mark and the live tests added to the same risk in
+  that version, with theirs. Our design choice, not required by Article 9.
 - The history check also replays the events: each version's state must be the one its events
-  lead to. Our design choice, not required by Article 9.
+  lead to, and each signed-off version must meet the sign-off rules.
+  Our design choice, not required by Article 9.
 
 ## Limits
 
 - Completeness is not compliance. The list of gaps is our reading of Article 9 and needs a legal expert's confirmation.
 - Identity comes from a request header. Anyone can send any name, so this is not access control.
 - There is no separation between customers' data.
-- The history detects an edited or removed event. It may not detect the newest events being removed. It cannot detect someone with database administrator rights rewriting it from any point onward with new hashes, or someone who can write to the database adding false events that follow the rules or changing a version's records before it is approved.
+- The history detects an edited or removed event. It may not detect the newest events being removed. It cannot detect someone with database administrator rights rewriting it from any point onward with new hashes, or someone who can write to the database adding false events that follow the rules, or changing a version's content, including who it says last wrote each text and record, before it is approved.
 - The service cannot know whether a result was already known when a pass mark was typed.
 - Article 9(8) speaks of prior defined metrics and probabilistic thresholds. The service stores one number and a direction; it does not check that the number is a suitable threshold.
 - For text and records carried into a new version, the approval rule looks only at who changed each one last. If someone else later edits what you wrote, you may be able to approve it.
 - A version opened by mistake cannot be discarded. Until it is completed and approved, no other version can be opened.
 - A result counts as repeated only when its value and evidence reference both match one in an earlier version. A changed number or a renamed report is not noticed.
 - The service checks that each set-aside item has a reason, not that the reason is sound.
+- The history check holds every signed-off version to the sign-off rules as they are today. A later change to those rules can flag an older approval.
+- A withdrawn test is linked only to tests added to the same risk. A risk withdrawn and added again is listed, but not linked.
