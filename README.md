@@ -58,8 +58,12 @@ curl -s http://127.0.0.1:8000/systems -H "Authorization: Bearer $TOKEN" -H 'Cont
   -d '{"name": "CV ranking", "intended_purpose": "Rank job applications"}'
 ```
 
-The answer carries version 1, with its list of gaps. Interactive documentation:
-<http://127.0.0.1:8000/docs>.
+The answer carries version 1, with its list of gaps. Nobody can work on it yet: an admin gives
+each person a role on the system, and nobody can give themselves one. Create two more accounts
+with `POST /accounts`; each person chooses a password with their own setup code. Then give one
+of them the writer role and the other the approver role with `POST /systems/{id}/roles`. The
+writer fills in the draft and submits it, and the approver signs it off. Interactive
+documentation: <http://127.0.0.1:8000/docs>.
 
 ## Tests
 
