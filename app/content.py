@@ -160,21 +160,43 @@ def gaps(version_id, content) -> list[dict]:
     return found
 
 
-def earlier_results(cursor, version) -> dict:
-    """(value, evidence ignoring case) of every run in an earlier version: the latest such version."""
-    runs = db.many(
+def earlier_runs(cursor, version) -> list[dict]:
+    """Value, evidence and version number of every run in an earlier version, by version number."""
+    return db.many(
         cursor,
         "SELECT u.value, u.evidence, v.number FROM runs u JOIN tests t ON t.id = u.test_id "
         "JOIN risks r ON r.id = t.risk_id JOIN versions v ON v.id = r.version_id "
         "WHERE v.system_id = %s AND v.number < %s ORDER BY v.number",
         version["system_id"], version["number"],
     )
+
+
+def runs_before(version, versions) -> list[dict]:
+    """The same, from the system's versions with their content, as the history check is given them.
+    A version's content holds every run of every test of every risk, withdrawn ones included."""
+    earlier = sorted((other for other in versions if other["number"] < version["number"]),
+                     key=lambda other: other["number"])
+    return [{"value": run["value"], "evidence": run["evidence"], "number": other["number"]}
+            for other in earlier for risk in other["content"]["risks"] for test in risk["tests"]
+            for run in test["runs"]]
+
+
+def earlier_results(runs) -> dict:
+    """(value, evidence ignoring case) of every run in an earlier version: the latest such version."""
     return {(run["value"], run["evidence"].casefold()): run["number"] for run in runs}
 
 
 def set_aside(cursor, version, content) -> list[dict]:
-    """What the version has put aside or reused. The approver accepts each one, with a reason."""
-    earlier = earlier_results(cursor, version)
+    """What the version has put aside or reused, read from the database."""
+    return put_aside(version, content, earlier_runs(cursor, version))
+
+
+def put_aside(version, content, runs) -> list[dict]:
+    """What the version has put aside or reused. The approver accepts each one, with a reason.
+
+    `runs` are those of the earlier versions, as `earlier_runs` or `runs_before` give them.
+    """
+    earlier = earlier_results(runs)
     found = []
 
     def item(kind, record, **says):

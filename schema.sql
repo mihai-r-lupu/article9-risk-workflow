@@ -212,3 +212,21 @@ CREATE TABLE monitoring_sends (
     answer     json NOT NULL,
     UNIQUE (system_id, kind, sent_id)
 );
+
+-- Piece 4, the signed receipt: every key that has signed a receipt the service gave out.
+-- Service-wide, like the key it lists. The service only ever adds a key.
+CREATE TABLE receipt_keys (
+    id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    key             text NOT NULL UNIQUE,  -- the verifier key: name+key ID+public key
+    first_signed_at timestamptz NOT NULL
+);
+
+CREATE FUNCTION refuse_receipt_key_change() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'receipt keys cannot be changed or removed';
+END $$;
+
+CREATE TRIGGER receipt_keys_keep_rows BEFORE UPDATE OR DELETE ON receipt_keys
+    FOR EACH ROW EXECUTE FUNCTION refuse_receipt_key_change();
+CREATE TRIGGER receipt_keys_keep_table BEFORE TRUNCATE ON receipt_keys
+    FOR EACH STATEMENT EXECUTE FUNCTION refuse_receipt_key_change();

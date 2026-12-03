@@ -6,6 +6,7 @@ the rules, change the rows, append the history event. All of it commits together
 
 import json
 from collections import defaultdict
+from contextlib import asynccontextmanager
 
 import psycopg
 from fastapi import Depends, FastAPI
@@ -14,7 +15,7 @@ from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 from starlette.exceptions import HTTPException
 
-from . import content, db, history, models, monitoring, roles, shared, sign_in, signoff
+from . import content, db, history, models, monitoring, receipt, roles, shared, sign_in, signoff
 from .models import Refused, not_found, refusals
 from .shared import lock_system, require_system
 from .sign_in import Actor, Admin
@@ -28,9 +29,16 @@ OWNING_VERSION = {
              "JOIN tests t ON t.risk_id = r.id WHERE t.id = %s",
 }
 
+
+@asynccontextmanager
+async def lifespan(app):
+    receipt.start()  # the signing key, read once
+    yield
+
+
 # Every route asks who is signed in (sign_in.OPEN excepted), and any route can answer 401.
 app = FastAPI(title="Article 9 risk management", dependencies=[Depends(sign_in.signed_in)],
-              responses=refusals(401))
+              responses=refusals(401), lifespan=lifespan)
 app.include_router(sign_in.router)
 app.include_router(monitoring.router)
 
@@ -280,7 +288,8 @@ def approve(version_id: int, body: models.Approval, actor: Actor):
         if body.fingerprint != content.fingerprint(version, current):
             raise Refused(409, "stale_fingerprint",
                           "The content changed after you read it. Read it again before approving.")
-        if signoff.worked_on(cursor, version, actor.id):  # the second guard, behind the approver role
+        # the second guard, behind the approver role
+        if signoff.worked_on(version, current, history.events(cursor, version["system_id"]), actor.id):
             raise Refused(403, "approver_conflict",
                           "You worked on this version, so someone else has to approve it.")
         require_complete(content.gaps(version_id, current))
@@ -309,7 +318,8 @@ def approve(version_id: int, body: models.Approval, actor: Actor):
         )
         approval = {name: version[name] for name in history.APPROVAL_FIELDS}
         history.record(cursor, version, actor, "version_approved", approval)
-        return view(cursor, version)
+        head = history.head(cursor, version["system_id"])  # this approval's event is the last
+        return {**view(cursor, version), "receipt": receipt.sign(cursor, actor.company_id, version["system_id"], head)}
 
 
 # --- Records of a draft ------------------------------------------------------------------
@@ -482,3 +492,30 @@ def remove_role(system_id: int, account_id: int, admin: Admin):
             removed = {"account": account_id, "name": account["name"], "role": held}
             history.record(cursor, {"system_id": system_id, "id": SYSTEM_ONLY}, admin, roles.REMOVED, removed)
         return roles.listed(cursor, system_id)
+
+
+# --- Receipts ----------------------------------------------------------------------------
+
+@app.get("/systems/{system_id}/receipt", responses=refusals(404, 422))
+def get_receipt(system_id: int, actor: Actor):
+    """A signed receipt of the history as it is in one snapshot. Asking writes no event."""
+    with db.transaction(snapshot=True) as cursor:
+        require_system(cursor, system_id)
+        head = history.head(cursor, system_id)
+    with db.transaction() as cursor:  # the key is listed outside the snapshot
+        return {"receipt": receipt.sign(cursor, actor.company_id, system_id, head)}
+
+
+@app.get("/systems/{system_id}/export", responses=refusals(404, 422))
+def export(system_id: int, actor: Actor):
+    """What the history check reads, as stored, for the receipt checker."""
+    with db.transaction(snapshot=True) as cursor:
+        require_system(cursor, system_id)
+        events, versions = history.load(cursor, system_id)
+        return {"system_id": system_id, "company_id": actor.company_id, "events": events, "versions": versions}
+
+
+@app.get("/receipt-keys")
+def receipt_keys():
+    with db.transaction(snapshot=True) as cursor:
+        return content.plain(receipt.keys(cursor))

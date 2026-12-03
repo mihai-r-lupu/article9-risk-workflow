@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import threading
 from collections import namedtuple
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -25,7 +26,7 @@ import psycopg
 from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
 
-from app import first_admin, history
+from app import first_admin, history, receipt_key
 from app.main import OWNING_VERSION, app
 
 client = TestClient(app)
@@ -34,6 +35,8 @@ PASSWORD = "a passphrase only the tests use"
 ACCOUNTS = {}  # name -> {"id", "email", "token"}, emptied for each test
 KEEPER = "keeper"  # the helpers' own admin: records the systems and gives the roles
 SECRETS = {"passwords": set(), "issued": set()}  # sent and handed out during the test
+SIGNING_KEYS = set()  # every signing key the key command made during the run, and its base64
+RACING = threading.Event()  # set while the race helper has requests in flight
 
 
 # --- Every response the suite receives is held against what /docs publishes ----------------
@@ -117,9 +120,32 @@ def keeps_secrets(response):
         assert secret == handed_out or secret not in text, f"{where} with a token or code it did not issue"
     if handed_out:
         SECRETS["issued"].add(handed_out)
+    for number, secret in enumerate(sorted(SIGNING_KEYS), start=1):
+        assert secret not in text, f"{where} with signing key text {number} of {len(SIGNING_KEYS)}"
 
 
-client.event_hooks = {"response": [published, signed_off_verifies, keeps_secrets]}
+# --- The receipt checker runs the history check the service runs ---------------------------
+
+def export_agrees(response):
+    """A scan of the whole run: whenever the history check answers, the export answers too, and the
+    shared check on the export gives the same answer.
+
+    The two are read one after the other, so an answer received while the race helper has requests
+    in flight is skipped: a request landing between them would differ by design.
+    """
+    if not (response.request.url.path.endswith("/history/verify") and response.status_code == 200):
+        return
+    if RACING.is_set():
+        return
+    response.read()
+    path = response.request.url.path.removesuffix("/history/verify") + "/export"
+    exported = client.get(path, headers={"Authorization": response.request.headers["Authorization"]})
+    assert exported.status_code == 200, f"GET {path} answered {exported.status_code} {exported.text[:300]}"
+    offline = history.check(exported.json()["events"], exported.json()["versions"])
+    assert offline == response.json(), f"the history check said {response.json()}, on the export {offline}"
+
+
+client.event_hooks = {"response": [published, signed_off_verifies, keeps_secrets, export_agrees]}
 
 
 def client_at(address):
@@ -147,6 +173,33 @@ def command(*arguments):
 
 def code_in(output):
     return output.split()[-1]
+
+
+def key_command(*arguments):
+    """Run the receipt key command in this process: its exit code and what it printed."""
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        code = receipt_key.main(list(arguments))
+    return code, said.getvalue()
+
+
+def make_key(name, path):
+    """A new signing key file: the public key the command printed. The signing key joins the secrets scan."""
+    code, said = key_command("--name", name, "--file", str(path))
+    assert code == 0, f"the key command for {name} exited {code}: {said}"
+    signing = path.read_text().removesuffix("\n")
+    SIGNING_KEYS.update({signing, signing.split("+", 4)[4]})
+    return said.splitlines()[-1]
+
+
+@contextlib.contextmanager
+def racing():
+    """Marks the window in which the race helper has requests in flight."""
+    RACING.set()
+    try:
+        yield
+    finally:
+        RACING.clear()
 
 
 def bearer(token):
@@ -278,7 +331,8 @@ ROUTES = {
     "approver": {("POST", "/versions/{version_id}/request-changes"), ("POST", "/versions/{version_id}/approve")},
     "read": {("GET", "/systems"), ("GET", "/versions/{version_id}"), ("GET", "/reviews/due"),
              ("GET", "/systems/{system_id}/events"), ("GET", "/systems/{system_id}/history/verify"),
-             ("GET", "/systems/{system_id}/roles"), ("GET", "/systems/{system_id}/monitoring-keys")},
+             ("GET", "/systems/{system_id}/roles"), ("GET", "/systems/{system_id}/monitoring-keys"),
+             ("GET", "/systems/{system_id}/receipt"), ("GET", "/systems/{system_id}/export"), ("GET", "/receipt-keys")},
     "monitoring key": {("POST", "/monitoring/results"), ("POST", "/monitoring/incidents")},
     "sign-in": {("POST", "/sign-in"), ("POST", "/accounts/setup"), ("POST", "/sign-out"), ("GET", "/me"),
                 ("POST", "/me/password"), ("GET", "/accounts"), ("POST", "/accounts"),

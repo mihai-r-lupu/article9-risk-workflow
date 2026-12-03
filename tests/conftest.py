@@ -15,6 +15,18 @@ import helpers
 SCHEMA = (Path(__file__).parent.parent / "schema.sql").read_text()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def started(tmp_path_factory):
+    """The service's start-up, run once for the whole suite before the first request, with a key
+    the key command made. The key is held by the app's module, so every client signs with it."""
+    path = tmp_path_factory.mktemp("receipt") / "service.key"
+    helpers.make_key("art9.test", path)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("RECEIPT_KEY_FILE", str(path))
+        with helpers.client:
+            yield path
+
+
 @pytest.fixture(scope="session")
 def server_url():
     if url := os.environ.get("DATABASE_URL"):

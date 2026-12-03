@@ -13,8 +13,8 @@ import pytest
 from psycopg.conninfo import conninfo_to_dict
 
 from app import main
-from helpers import (RISK, account, account_id, approval, approved_system, complete_draft, gaps, read, role_for,
-                     send, submit, verify)
+from helpers import (RISK, account, account_id, approval, approved_system, complete_draft, gaps, racing, read,
+                     role_for, send, submit, verify)
 
 
 def wait_until_waiting(database, count):
@@ -38,7 +38,7 @@ def race(database, *requests, lock="LOCK TABLE events IN EXCLUSIVE MODE"):
         if len(request) > 2 and request[2]:
             account(request[2])  # made and signed in before anything is locked
             role_for(*request[:3])  # and given its role, for it cannot be given while the events are locked
-    with ThreadPoolExecutor() as pool, psycopg.connect(database) as blocker:
+    with ThreadPoolExecutor() as pool, psycopg.connect(database) as blocker, racing():
         blocker.execute(lock)
         started = []
         for count, request in enumerate(requests, start=1):
