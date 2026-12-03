@@ -61,19 +61,20 @@ test creates a schema of its own and drops it afterwards. Without it they start 
 
 | Method and path | What it does |
 |---|---|
+| `GET /systems` | Every system with its versions and their states |
 | `POST /systems` | Record a system (`name`, `intended_purpose`) and open version 1 |
 | `POST /systems/{id}/versions` | Reopen: a new draft copied from the approved version (`reason`) |
-| `GET /versions/{id}` | Content, state, gaps, approval and fingerprint |
-| `PATCH /versions/{id}` | Change the intended purpose or a note |
+| `GET /versions/{id}` | Content, state, gaps, set-aside items, approval and fingerprint |
+| `PATCH /versions/{id}` | Change the intended purpose or a note (`intended_purpose`, `misuse_note`, `interaction_note`, `deployer_note`, `vulnerable_note`, `post_market_note`) |
 | `POST /versions/{id}/submit` | `draft` to `in_review` |
 | `POST /versions/{id}/request-changes` | `in_review` to `draft` (`reason`) |
-| `POST /versions/{id}/approve` | `in_review` to `approved` (`fingerprint`, `overall_residual_judgement`, `overall_residual_acceptable`, `next_review_date`) |
-| `POST /versions/{id}/risks` | Add a risk |
+| `POST /versions/{id}/approve` | `in_review` to `approved` (`fingerprint`, `overall_residual_judgement`, `overall_residual_acceptable`, `next_review_date`, `accepted_set_aside`) |
+| `POST /versions/{id}/risks` | Add a risk (`hazard`, `affects`, `source`; optional `severity`, `likelihood`, `residual_severity`, `residual_likelihood`, `residual_acceptable`, `rationale`) |
 | `PATCH /risks/{id}` | Change a risk |
 | `POST /risks/{id}/withdraw` | Withdraw a risk (`reason`) |
 | `POST /risks/{id}/outside-scope` | Mark a risk outside Article 9 scope (`reason`) |
 | `POST /risks/{id}/in-scope` | Remove that mark |
-| `POST /risks/{id}/measures` | Add a measure |
+| `POST /risks/{id}/measures` | Add a measure (`kind`, `description`, `status`; optional `requirements`) |
 | `PATCH /measures/{id}` | Change a measure |
 | `POST /measures/{id}/withdraw` | Withdraw a measure (`reason`) |
 | `POST /risks/{id}/tests` | Add a test with its pass mark (`metric`, `comparator`, `threshold`) |
@@ -85,8 +86,9 @@ test creates a schema of its own and drops it afterwards. Without it they start 
 | `GET /systems/{id}/history/verify` | Check the history and the signed-off versions |
 
 Every refusal has the shape `{"code": …, "message": …}`; a refused submit or approval for
-incompleteness also lists `gaps`. Statuses: 401 no name, 403 the approver worked on the
-version, 404 unknown record, 409 not allowed as things stand, 422 invalid input.
+incompleteness also lists `gaps`, and a refused approval for set-aside items lists `missing`.
+Statuses: 401 no name, 403 the approver worked on the version, 404 unknown record,
+409 not allowed as things stand, 422 invalid input.
 
 ## Rules
 
@@ -113,7 +115,7 @@ Each rule either quotes the words of Article 9 it serves, or says that it is our
 - `deployer_note_empty`, 9(5): the note on the deployer and the context of use is filled in.
   "due consideration shall be given to the technical knowledge, experience, education, the training to be expected by the deployer, and the presumable context in which the system is intended to be used"
 - `measure_planned`, 9(5): no live measure of an in-scope risk is still only planned.
-  "The risk management measures referred to in paragraph 2, point (d), shall be such that the relevant residual risk associated with each hazard"
+  "The risk management measures referred to in paragraph 2, point (d), shall be such that the relevant residual risk associated with each hazard, as well as the overall residual risk of the high-risk AI systems is judged to be acceptable."
   Our reading: a measure that is not in place yet cannot be what makes that risk acceptable.
 - `residual_incomplete`, 9(5): the residual risk has a severity, a likelihood and a rationale.
   "the relevant residual risk associated with each hazard"
@@ -178,12 +180,22 @@ Each rule either quotes the words of Article 9 it serves, or says that it is our
   update, delete or truncate events. Our design choice, not required by Article 9.
 - A system has at most one approved version and at most one version being worked on.
   Our design choice, not required by Article 9.
+- Before approving, the approver accepts, each with a reason, everything set aside in the
+  version: withdrawn records, risks marked outside Article 9 scope, pass marks changed from the
+  earlier version, failed results that no longer count, and results repeated from an earlier
+  version. Our design choice, not required by Article 9.
+- The history check also replays the events: each version's state must be the one its events
+  lead to. Our design choice, not required by Article 9.
 
 ## Limits
 
 - Completeness is not compliance. The list of gaps is our reading of Article 9 and needs a legal expert's confirmation.
 - Identity comes from a request header. Anyone can send any name, so this is not access control.
 - There is no separation between customers' data.
-- The history detects an edited or removed event. It cannot detect the newest events being removed, or someone with database administrator rights rewriting it from any point onward with new hashes.
+- The history detects an edited or removed event. It may not detect the newest events being removed. It cannot detect someone with database administrator rights rewriting it from any point onward with new hashes, or someone who can write to the database adding false events that follow the rules or changing a version's records before it is approved.
 - The service cannot know whether a result was already known when a pass mark was typed.
 - Article 9(8) speaks of prior defined metrics and probabilistic thresholds. The service stores one number and a direction; it does not check that the number is a suitable threshold.
+- For text and records carried into a new version, the approval rule looks only at who changed each one last. If someone else later edits what you wrote, you may be able to approve it.
+- A version opened by mistake cannot be discarded. Until it is completed and approved, no other version can be opened.
+- A result counts as repeated only when its value and evidence reference both match one in an earlier version. A changed number or a renamed report is not noticed.
+- The service checks that each set-aside item has a reason, not that the reason is sound.
