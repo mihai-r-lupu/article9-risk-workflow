@@ -2,12 +2,18 @@
 
 A test says who is asking by a name. `account` makes the account of that name the first time:
 the first-admin command, an admin creating it, the setup code, a password and a real sign-in.
+
+Roles are given the way a team gives them: systems are recorded, and roles given, by an admin
+of the helpers' own (`KEEPER`), never by the `admin` the tests call by name. A request as a
+person on a writer or approver route first gives that person the role the route needs, through
+the role route, when the person has never held a role on that system and the service allows it.
 """
 
 import contextlib
 import hashlib
 import io
 import json
+import os
 import re
 from collections import namedtuple
 from dataclasses import dataclass
@@ -20,12 +26,13 @@ from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
 
 from app import first_admin, history
-from app.main import app
+from app.main import OWNING_VERSION, app
 
 client = TestClient(app)
 SPEC = app.openapi()
 PASSWORD = "a passphrase only the tests use"
 ACCOUNTS = {}  # name -> {"id", "email", "token"}, emptied for each test
+KEEPER = "keeper"  # the helpers' own admin: records the systems and gives the roles
 SECRETS = {"passwords": set(), "issued": set()}  # sent and handed out during the test
 
 
@@ -99,7 +106,8 @@ def keeps_secrets(response):
     handed_out = None
     if request.method == "POST" and response.is_success and response.content:
         body = response.json()
-        handed_out = body.get("token") or body.get("setup_code")
+        if isinstance(body, dict):  # the role routes answer a list
+            handed_out = body.get("token") or body.get("setup_code")
     where = f"{request.method} {request.url.path} answered {response.status_code}"
     assert "$argon2" not in text, f"{where} with a password hash"
     assert not any(password in text for password in SECRETS["passwords"]), f"{where} with a password"
@@ -179,7 +187,7 @@ def account(name="alice"):
         said = command("--company", "Acme", "--email", "admin@example.com", "--name", "admin")[1]
         ACCOUNTS["admin"] = ready("admin@example.com", code_in(said))
     if name not in ACCOUNTS:
-        created = create_account(name)
+        created = create_account(name, admin=name == KEEPER)
         ACCOUNTS[name] = ready(created["email"], created["setup_code"], created["id"])
     return ACCOUNTS[name]
 
@@ -249,23 +257,98 @@ def tomorrow() -> str:
     return (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
 
 
+# --- Roles -------------------------------------------------------------------------------
+
+# Every route of the service, by who may use it. A route added later must be placed here:
+# test_roles fails for a route in none of these lists, or in two.
+ROUTES = {
+    "admin": {("POST", "/systems"), ("POST", "/systems/{system_id}/roles"),
+              ("POST", "/systems/{system_id}/roles/{account_id}/remove")},
+    "writer": {
+        ("POST", "/systems/{system_id}/versions"), ("PATCH", "/versions/{version_id}"),
+        ("POST", "/versions/{version_id}/submit"), ("POST", "/versions/{version_id}/risks"),
+        ("PATCH", "/risks/{risk_id}"), ("POST", "/risks/{risk_id}/withdraw"),
+        ("POST", "/risks/{risk_id}/outside-scope"), ("POST", "/risks/{risk_id}/in-scope"),
+        ("POST", "/risks/{risk_id}/measures"), ("PATCH", "/measures/{measure_id}"),
+        ("POST", "/measures/{measure_id}/withdraw"), ("POST", "/risks/{risk_id}/tests"),
+        ("PATCH", "/tests/{test_id}"), ("POST", "/tests/{test_id}/withdraw"), ("POST", "/tests/{test_id}/runs"),
+    },
+    "approver": {("POST", "/versions/{version_id}/request-changes"), ("POST", "/versions/{version_id}/approve")},
+    "read": {("GET", "/systems"), ("GET", "/versions/{version_id}"), ("GET", "/reviews/due"),
+             ("GET", "/systems/{system_id}/events"), ("GET", "/systems/{system_id}/history/verify"),
+             ("GET", "/systems/{system_id}/roles")},
+    "sign-in": {("POST", "/sign-in"), ("POST", "/accounts/setup"), ("POST", "/sign-out"), ("GET", "/me"),
+                ("POST", "/me/password"), ("GET", "/accounts"), ("POST", "/accounts"),
+                ("POST", "/accounts/{account_id}/setup-code"), ("POST", "/accounts/{account_id}/disable"),
+                ("GET", "/openapi.json"), ("GET", "/docs"), ("GET", "/docs/oauth2-redirect"), ("GET", "/redoc")},
+}
+
+
+def database_rows(query, *params):
+    """Read the test's database directly: the helpers' own bookkeeping, never a test's assertion."""
+    with psycopg.connect(os.environ["DATABASE_URL"], row_factory=dict_row) as connection:
+        return connection.execute(query, params).fetchall()
+
+
+def needed_role(method, url):
+    """The role a request needs and the system it is about, or None (not a role route, or no such record)."""
+    for role in ("writer", "approver"):
+        for verb, template in ROUTES[role]:
+            found = re.fullmatch(re.sub(r"\{[^}]+\}", "([^/]+)", template), url.split("?")[0])
+            if verb == method and found and found.group(1).isdigit():
+                table, record_id = template.split("/")[1], int(found.group(1))
+                query = OWNING_VERSION.get(table, "SELECT id AS system_id FROM systems WHERE id = %s")
+                owner = database_rows(query, record_id)
+                return (role, owner[0]["system_id"]) if owner else None
+    return None
+
+
+def ever_held(system, person) -> bool:
+    """Whether the person has been given a role on the system, by the service or by a forged event."""
+    for event in database_rows(
+            "SELECT data::text AS data FROM events WHERE system_id = %s AND action = 'role_given'", system):
+        with contextlib.suppress(ValueError, RecursionError, AttributeError):
+            if json.loads(event["data"]).get("account") == account_id(person):
+                return True
+    return False
+
+
+def give_role(system, person, role):
+    """As the helpers' admin, through the role route. Whether the service gave it: it may refuse."""
+    response = send("POST", f"/systems/{system}/roles", KEEPER, {"account_id": account_id(person), "role": role})
+    refusals = ("wrote_on_system", "decided_on_system", "account_disabled")
+    assert response.status_code == 200 or response.json().get("code") in refusals, response.text
+    return response.status_code == 200
+
+
+def role_for(method, url, actor):
+    """Before a request as a person: the role the route needs, if the person never held one here."""
+    if actor is not None and (needed := needed_role(method, url)):
+        role, system = needed
+        if not ever_held(system, actor):
+            give_role(system, actor, role)
+
+
 # --- Requests ----------------------------------------------------------------------------
 
-def send(method, url, actor=None, body=None, headers=None, via=client, **options):
+def send(method, url, actor=None, body=None, headers=None, via=client, roles=True, **options):
+    """`roles=False` sends as the person exactly as they stand: no role is given first."""
     signed = {} if actor is None else bearer(account(actor)["token"])
+    if roles:
+        role_for(method, url, actor)
     return via.request(method, url, json=body, headers={**signed, **(headers or {})}, **options)
 
 
-def call(method, url, actor=None, body=None):
+def call(method, url, actor=None, body=None, roles=True):
     """A request that must succeed."""
-    response = send(method, url, actor, body)
+    response = send(method, url, actor, body, roles=roles)
     assert response.is_success, f"{method} {url} as {actor}: {response.status_code} {response.text}"
     return response.json()
 
 
-def refused(status, code, method, url, actor=None, body=None):
+def refused(status, code, method, url, actor=None, body=None, roles=True):
     """A request that must be refused with exactly this status and code."""
-    response = send(method, url, actor, body)
+    response = send(method, url, actor, body, roles=roles)
     assert (response.status_code, response.json().get("code")) == (status, code), (
         f"{method} {url} as {actor}: expected {status} {code}, got {response.status_code} {response.text}"
     )
@@ -297,8 +380,10 @@ WRITES = {
 # --- Steps of an assessment --------------------------------------------------------------
 
 def new_system(actor="alice"):
+    """Recorded by the helpers' admin, with `actor` as its writer."""
     body = {"name": "CV ranking", "intended_purpose": "Rank job applications"}
-    created = call("POST", "/systems", actor, body)
+    created = call("POST", "/systems", KEEPER, body)
+    assert give_role(created["id"], actor, "writer")
     return created["id"], created["version"]["id"]
 
 
@@ -442,15 +527,46 @@ def sql(database, statement, *params):
 Who = namedtuple("Who", "id name")  # what the history takes from an account
 
 
-def forge(database, version_id, action, data, system_id=None, actor="mallory"):
-    """Append an event the way the service would chain it, with the event triggers left on."""
+def forge(database, version_id, action, data, system_id=None, actor="mallory", give=True):
+    """Append an event the way the service would chain it, with the event triggers left on.
+
+    A role event names no version: pass `version_id=None` and the `system_id`. The actor of a
+    forged approval is first given the approver role through the service, where the service
+    allows it, unless `give` is False.
+    """
     who = Who(account_id(actor), actor)
+    if action == "version_approved" and give:
+        give_role(system_id or system_of(version_id), actor, "approver")
     with psycopg.connect(database, row_factory=dict_row) as connection:
         cursor = connection.cursor()
-        version = cursor.execute("SELECT * FROM versions WHERE id = %s", [version_id]).fetchone()
-        version["system_id"] = system_id or version["system_id"]
+        if version_id is None:
+            version = {"id": None, "system_id": system_id}
+        else:
+            version = cursor.execute("SELECT * FROM versions WHERE id = %s", [version_id]).fetchone()
+            version["system_id"] = system_id or version["system_id"]
         history.record(cursor, version, who, action, data)
         return cursor.execute("SELECT max(id) AS id FROM events").fetchone()["id"]
+
+
+def system_of(version_id):
+    return database_rows("SELECT system_id FROM versions WHERE id = %s", version_id)[0]["system_id"]
+
+
+def forge_approver(database, version_id, person):
+    """Make someone who worked on the version its approver by a forged role event, so that `approve`
+    reaches its second guard. The history check rightly reports the event, so a test that uses this
+    never approves honestly on that system afterwards."""
+    system = system_of(version_id)
+    held = {h["account_id"]: h["role"] for h in call("GET", f"/systems/{system}/roles", "reader", roles=False)}
+    return forge_role(database, system, person, "approver", previous_role=held.get(account_id(person)))
+
+
+def forge_role(database, system_id, person, role, by="keeper", previous_role=None, action="role_given"):
+    """A role event appended by someone who can write to the database, chained like the service's."""
+    data = {"account": account_id(person), "name": person, "role": role}
+    if action == "role_given":
+        data["previous_role"] = previous_role
+    return forge(database, None, action, data, system_id=system_id, actor=by)
 
 
 def broken(problem):

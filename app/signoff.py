@@ -16,6 +16,11 @@ TEXT = TypeAdapter(models.Required, config=ConfigDict(str_strip_whitespace=True)
 ACCEPTANCES = TypeAdapter(list[models.Acceptance])
 
 
+def is_work(event) -> bool:
+    """Work as the approval rule counts it: an event of a version that is not a decision."""
+    return event["version_id"] is not None and event["action"] not in DECISIONS
+
+
 def worked_on(cursor, version, account_id) -> bool:
     """Whether this account opened, changed or submitted the version, or last wrote part of it."""
     # The last author of each text and record, which may date from an earlier version.
@@ -29,8 +34,8 @@ def worked_on(cursor, version, account_id) -> bool:
         "UNION SELECT t.changed_by FROM tests t JOIN risks r ON r.id = t.risk_id WHERE r.version_id = %s",
         *[version["id"]] * 3,
     )
-    events = db.many(cursor, "SELECT actor, action FROM events WHERE version_id = %s", version["id"])
-    workers = [event["actor"] for event in events if event["action"] not in DECISIONS]
+    events = db.many(cursor, "SELECT version_id, actor, action FROM events WHERE version_id = %s", version["id"])
+    workers = [event["actor"] for event in events if is_work(event)]
     workers += [*wrote_text.values(), *(row["changed_by"] for row in wrote_record)]
     return account_id in workers
 

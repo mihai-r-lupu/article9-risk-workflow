@@ -154,3 +154,7 @@ CREATE TRIGGER events_keep_rows BEFORE UPDATE OR DELETE ON events
     FOR EACH ROW EXECUTE FUNCTION refuse_history_change();
 CREATE TRIGGER events_keep_table BEFORE TRUNCATE ON events
     FOR EACH STATEMENT EXECUTE FUNCTION refuse_history_change();
+
+-- Piece 1b: roles per AI system
+-- A role event belongs to the system, not to a version.
+ALTER TABLE events ALTER COLUMN version_id DROP NOT NULL;
