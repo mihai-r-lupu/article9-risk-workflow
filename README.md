@@ -209,8 +209,8 @@ who sign it off is our design choice.
 - An admin records each AI system and gives people a role on it: writer or approver. Nobody can
   give themselves a role, admins included.
 - A writer opens versions, changes drafts, records test runs and submits. An approver sends a
-  version back or approves it. Every signed-in account can read every system; reading needs no
-  role.
+  version back or approves it. Every signed-in account can read every system of its company;
+  reading needs no role.
 - On one system a person is a writer or an approver, never both, and never one after having acted
   as the other. Someone who has written anything on a system can never become its approver.
   Someone who has approved or sent back a version can never become its writer. A role given by
@@ -229,20 +229,22 @@ who sign it off is our design choice.
 
 - Each company's data is kept apart by the database itself, not only by the service's code. Every
   record carries its company, and the database refuses a link between two companies' records. Ids
-  kept inside a record's data, such as who last wrote each text, are not links; the service writes
-  them only from the signed-in account.
+  kept inside a record's data are not links, so the database does not check them. Where they name
+  a person, such as who last wrote a text or who was given a role, the service writes only
+  accounts of the same company.
 - The service connects as a restricted database user. It cannot skip these rules, owns no table,
   and cannot delete anything or change the history.
-- The company always comes from the signed-in account, never from anything a request says. Another
-  company's system, version or account answers 404, exactly like one that does not exist.
+- The company always comes from the signed-in account or the monitoring key, never from anything a
+  request says. Another company's system, version or account answers 404, exactly like one that
+  does not exist.
 - The operator creates each company and its first admin with the command above, run once per
   company.
 - The history's hash covers the company, so a system's history moved to another company is
   reported by the history check.
 - The whole test suite runs the service as the restricted user, so every request in the tests goes
-  through these rules; the tests' own SQL runs as the owner. One test fails if any table lacks its
-  rule, if any link could join two companies, or if the service's user could skip the rules,
-  delete a row or change the history.
+  through these rules; the tests' own SQL runs as the owner. One test fails if any table of a
+  company's data lacks its rule, if any link could join two companies, or if the service's user
+  could skip the rules, delete a row or change the history.
 - The service refuses to start if its database login, or a role it can act as, could see past
   these rules: a superuser, a role that can skip row security, or the tables' owner. It checks when
   it starts, not afterwards.
@@ -348,8 +350,8 @@ A monitoring tool sends results and incidents with a key of its own. 9(2)(c):
 "the evaluation of other risks possibly arising, based on the analysis of data gathered from the post-market monitoring system referred to in Article 72"
 
 - An admin creates a key for one AI system. It is shown once, stored only as a hash, ends after
-  the number of days chosen (1 to 365) and can be revoked. Any signed-in account can list a
-  system's keys.
+  the number of days chosen (1 to 365) and can be revoked. Any signed-in account of the company
+  can list a system's keys.
 - A key is not an account. It can only send results and incidents for its own system: it cannot
   read, edit, submit, approve or accept anything, and it never counts as someone who worked on a
   version. The sending routes answer 401 when the key is missing, unknown, expired or revoked.
@@ -409,7 +411,7 @@ Our design choice, not required by Article 9.
 - Completeness is not compliance. The list of gaps is our reading of Article 9 and needs a legal expert's confirmation.
 - An admin who creates an account sees its setup code and could use it first, then act in the person's name. The person would find they cannot choose a password. Invitations sent by email are not built.
 - A forgotten password cannot be reset yet, by email or by an admin. A disabled account cannot be enabled again, and its email cannot be used for a new one.
-- Roles are fixed: writer and approver on each system. There are no custom roles, no viewer role (every account reads every system) and no approval in several steps.
+- Roles are fixed: writer and approver on each system. There are no custom roles, no viewer role (every account reads every system of its company) and no approval in several steps.
 - The sign-in limit counts the address that connects to the service. Behind a proxy every sign-in comes from the proxy's address, and the limit then holds for everyone at once. Behind a proxy you trust, start uvicorn without `--no-proxy-headers` and with `--forwarded-allow-ips` set to the proxy's address.
 - Someone with many addresses gets 5 tries per email from each, every 15 minutes. Everyone behind one shared address shares its limit.
 - There is no second sign-in factor.
@@ -422,7 +424,6 @@ Our design choice, not required by Article 9.
 - Whoever can read the signing key file can sign receipts for any history. Keep it where the database's administrators cannot read it.
 - The time on a receipt is the service's own clock; no outside time-stamp proves it.
 - The hashes are computed over Python's JSON text of each entry, so the checker is written in Python and uses this repository's code.
-- Until customers' data is kept apart, the company in an export is not covered by the history's hashes.
 - The service cannot know whether a result was already known when a pass mark was typed.
 - Article 9(8) speaks of prior defined metrics and probabilistic thresholds. The service stores one number and a direction; it does not check that the number is a suitable threshold.
 - A version opened by mistake cannot be discarded. Until it is completed and approved, no other version can be opened.
