@@ -22,6 +22,7 @@ not amend Article 9. It moved the high-risk obligations to 2 December 2027 (Anne
 - A later review opens a new version, copied from the approved one. Test runs are not copied.
 - Every change is written to a hash-chained history that can be checked.
 - A monitoring tool sends test results and incidents with a key of its own. A failing result or an incident opens a new version, or goes into the one being worked on.
+- Every approval answer carries a signed receipt of the system's history. Kept outside the service, it lets a checker show later that the history was not rewritten up to that point.
 
 States: `draft → in_review → approved → superseded`, and `in_review → draft` when changes are
 requested.
@@ -35,8 +36,12 @@ docker compose up -d                 # PostgreSQL 16; schema.sql is applied on f
 python3.12 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 export DATABASE_URL=postgresql://art9:art9@localhost:5432/art9
+python -m app.receipt_key --name art9.example.com --file "$HOME/art9-receipt.key"  # once
+export RECEIPT_KEY_FILE="$HOME/art9-receipt.key"
 uvicorn app.main:app --no-proxy-headers
 ```
+
+The key command prints the service's public key. Keep a copy: the checker uses it.
 
 With your own PostgreSQL: create an empty database, set `DATABASE_URL` to it, run
 `psql "$DATABASE_URL" -f schema.sql`, then install and start as above.
@@ -67,6 +72,19 @@ with `POST /accounts`; each person chooses a password with their own setup code.
 of them the writer role and the other the approver role with `POST /systems/{id}/roles`. The
 writer fills in the draft and submits it, and the approver signs it off. Interactive
 documentation: <http://127.0.0.1:8000/docs>.
+
+To check the CV ranking system's history offline, save its receipt and its exported history, then run
+the checker with the public key the key command printed.
+
+```sh
+KEY=PASTE_THE_PUBLIC_KEY_HERE
+SYSTEM=$(curl -s http://127.0.0.1:8000/systems -H "Authorization: Bearer $TOKEN" \
+  | python3 -c 'import json, sys; print(next(s["id"] for s in json.load(sys.stdin) if s["name"] == "CV ranking"))')
+curl -s http://127.0.0.1:8000/systems/$SYSTEM/receipt -H "Authorization: Bearer $TOKEN" \
+  | python3 -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["receipt"])' > receipt.txt
+curl -s http://127.0.0.1:8000/systems/$SYSTEM/export -H "Authorization: Bearer $TOKEN" > history.json
+python -m app.check_receipt --key "$KEY" --receipt receipt.txt --history history.json
+```
 
 ## Tests
 
@@ -123,6 +141,9 @@ test creates a schema of its own and drops it afterwards. Without it they start 
 | `POST /monitoring-keys/{id}/revoke` | Admin: revoke a key |
 | `POST /monitoring/results` | With a monitoring key: send a result (`test`, `value`, `measured_at`, `result_id`) |
 | `POST /monitoring/incidents` | With a monitoring key: report an incident (`summary`, `incident_id`) |
+| `GET /systems/{id}/receipt` | A signed receipt of the system's history as it is now |
+| `GET /systems/{id}/export` | The system's history and versions, for the checker |
+| `GET /receipt-keys` | Every public key that has signed receipts, and the one in use |
 
 Every refusal has the shape `{"code": …, "message": …}`; a refused submit or approval for
 incompleteness also lists `gaps`, and a refused approval for set-aside items lists `missing`.
@@ -333,6 +354,16 @@ curl -s http://127.0.0.1:8000/monitoring/incidents -H "Authorization: Bearer $KE
 
 The answer says `added`: version 1 is still a draft.
 
+### Receipts
+
+Our design choice, not required by Article 9.
+
+- A receipt is a short text the service signs. It names the service, the company, the system, how many entries the system's history has and the hash of the last one, with the time. The signature is Ed25519, in the signed-note format (c2sp.org/signed-note) that Go's module checksum database uses.
+- Every approval answer carries a receipt that includes the approval. A receipt can also be asked for at any time. Asking for one adds nothing to the history.
+- The service signs with a key kept in a file, never in the database. It lists every key that has signed a receipt, so a receipt stays checkable after the key changes. To change the key, make a new one with the key command, point `RECEIPT_KEY_FILE` at it and restart.
+- Keep each receipt, and the public key, outside the service. Save the key when you start using the service, not when you check.
+- To check, export the history and run the checker on your own computer with this repository's code. It needs no database and no network. It checks the signature with the key you saved, and that the receipt names that key's service and the history's system and company. The history must have at least as many entries as the receipt counts, with the same hash at that entry. Then it runs the service's own history check on the export: every entry recomputed from the first, each version's states replayed, and each signed-off version held to the sign-off rules.
+
 ## Limits
 
 - Completeness is not compliance. The list of gaps is our reading of Article 9 and needs a legal expert's confirmation.
@@ -343,7 +374,13 @@ The answer says `added`: version 1 is still a draft.
 - Someone with many addresses gets 5 tries per email from each, every 15 minutes. Everyone behind one shared address shares its limit.
 - There is no second sign-in factor.
 - There is no separation between customers' data.
-- The history detects an edited or removed event. It may not detect the newest events being removed. It cannot detect someone with database administrator rights rewriting it from any point onward with new hashes, or someone who can write to the database adding false events that follow the rules, or changing a version's content, including who it says last wrote each text and record, before it is approved.
+- The history check detects an edited or removed event. On its own it may not detect the newest events being removed, or someone with database administrator rights rewriting the history from any point onward with new hashes. With a receipt, the checker detects such a removal or rewrite of anything up to the receipt's last entry; after it, it does not. Neither detects someone who can write to the database adding false events that follow the rules after the receipt's last entry, or changing a version's content, including who it says last wrote each text and record, before it is approved.
+- The service signs the history it holds when asked, even one already rewritten. A receipt shows what the service held at that moment.
+- The service could show different customers different histories. Nothing outside it, such as a public log or a witness, would notice.
+- Whoever can read the signing key file can sign receipts for any history. Keep it where the database's administrators cannot read it.
+- The time on a receipt is the service's own clock; no outside time-stamp proves it.
+- The hashes are computed over Python's JSON text of each entry, so the checker is written in Python and uses this repository's code.
+- Until customers' data is kept apart, the company in an export is not covered by the history's hashes.
 - The service cannot know whether a result was already known when a pass mark was typed.
 - Article 9(8) speaks of prior defined metrics and probabilistic thresholds. The service stores one number and a direction; it does not check that the number is a suitable threshold.
 - A version opened by mistake cannot be discarded. Until it is completed and approved, no other version can be opened.
