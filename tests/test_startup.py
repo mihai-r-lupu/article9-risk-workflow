@@ -157,8 +157,8 @@ CANNOT_CHECK = {
 }
 
 
-@pytest.mark.parametrize("url", CANNOT_CHECK.values(), ids=CANNOT_CHECK)
-def test_when_the_login_cannot_be_checked_the_service_does_not_start(url, monkeypatch):
+@pytest.mark.parametrize("case", CANNOT_CHECK)  # the case's name: pytest would print a URL and its password
+def test_when_the_login_cannot_be_checked_the_service_does_not_start(case, monkeypatch):
     """Red if the driver's own words come out, or a missing setting connects wherever libpq's
     defaults say."""
     # libpq's defaults point at the tests' server, as a host's could: they must not be used.
@@ -168,7 +168,7 @@ def test_when_the_login_cannot_be_checked_the_service_does_not_start(url, monkey
         if server.get(key):
             monkeypatch.setenv(variable, str(server[key]))
 
-    printed = refusal(url)
+    printed = refusal(CANNOT_CHECK[case])
 
     # Compared first: a failure must not repeat what was printed.
     told = f"RuntimeError: {UNCHECKED}" in printed

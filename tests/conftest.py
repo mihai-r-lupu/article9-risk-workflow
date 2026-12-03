@@ -49,10 +49,17 @@ def server_url():
     shutil.rmtree(directory, ignore_errors=True)
 
 
+class Hidden(str):
+    """A password pytest does not print when a fixture that holds it fails."""
+
+    def __repr__(self):
+        return "'<hidden>'"
+
+
 @pytest.fixture(scope="session")
 def service_password(server_url):
     """The service's login, made if it is not there, with a password of this run."""
-    password = secrets.token_urlsafe(16)
+    password = Hidden(secrets.token_urlsafe(16))
     login = sql.Identifier(SERVICE_LOGIN)
     with psycopg.connect(server_url, autocommit=True) as connection:
         if not connection.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", [SERVICE_LOGIN]).fetchone():
