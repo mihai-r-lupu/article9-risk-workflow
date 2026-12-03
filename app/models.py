@@ -76,6 +76,11 @@ class NewSystem(Body):
     intended_purpose: Required
 
 
+class NewRole(Body):
+    account_id: Annotated[int, Field(strict=True)]
+    role: Literal["writer", "approver"]
+
+
 class VersionPatch(Body):
     intended_purpose: Required = None
     misuse_note: str = None

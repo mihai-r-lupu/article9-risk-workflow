@@ -16,8 +16,8 @@ from psycopg.types.json import Jsonb
 
 from app import content, db, history
 from helpers import (NOTES, Who, accepted, account_id, add_measure, add_risk, add_run, add_test, approve,
-                     broken, call, complete_draft, events, forge, impossible, new_system, read, reopen,
-                     run_all_tests, send, sql, submit, verify)
+                     broken, call, complete_draft, events, forge, give_role, impossible, new_system, read, reopen,
+                     run_all_tests, send, sql, submit, system_of, verify)
 
 NOON = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
 WORKED = "Version 1 was approved by someone who worked on it."
@@ -44,9 +44,15 @@ def with_set_aside():
     return draft, accepted(("withdrawn_measure", measure), ("outside_scope_risk", outside))
 
 
-def approve_by_sql(database, version_id, actor="bob", left_out=None, event_data=None, **changes):
-    """`actor` and an `approved_by` in `changes` are names; the rows and the event get account ids."""
+def approve_by_sql(database, version_id, actor="bob", left_out=None, event_data=None, give=True, **changes):
+    """`actor` and an `approved_by` in `changes` are names; the rows and the event get account ids.
+
+    The actor is first given the approver role through the service, where the service allows it,
+    unless `give` is False.
+    """
     approver = Who(account_id(actor), actor)
+    if give:
+        give_role(system_of(version_id), actor, "approver")
     if changes.get("approved_by"):
         changes["approved_by"] = account_id(changes["approved_by"])
     with psycopg.connect(database, row_factory=dict_row) as connection:
@@ -134,17 +140,21 @@ def test_a_forged_approval_that_does_not_accept_exactly_the_list_is_reported(dat
 
 
 def test_the_opener_cannot_be_hidden_by_rewriting_who_opened_the_version(database):
-    """Red if the opener is read from the opened_by column and not from the history."""
-    system, version = new_system("olga")
-    call("PATCH", f"/versions/{version}", "alice", {**NOTES, "intended_purpose": "Rank applications"})
-    risk = add_risk(version)
-    add_measure(risk)
-    add_run(add_test(risk))
+    """Red if the opener is read from the opened_by column and not from the history.
+
+    Olga opens version 2: the helpers' admin records every system, so nobody else opens a version 1.
+    """
+    first = in_review()
+    approve(first.version)
+    version = reopen(first.system, actor="olga")["id"]
+    run_all_tests(version)
     submit(version)
+    sql(database, "UPDATE versions SET state = 'superseded' WHERE id = %s", first.version)
+    forge(database, first.version, "version_superseded", {"superseded_by": 2}, actor="bob")
     sql(database, "UPDATE versions SET opened_by = %s WHERE id = %s", account_id("nobody"), version)
     approve_by_sql(database, version, actor="olga")
 
-    assert verify(system) == broken(WORKED)
+    assert verify(first.system) == broken("Version 2 was approved by someone who worked on it.")
 
 
 def test_a_superseded_version_is_held_to_the_rules_too(database):

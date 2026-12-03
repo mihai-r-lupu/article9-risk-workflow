@@ -6,13 +6,17 @@ import pytest
 
 from app import db
 from helpers import (account, account_id, add_run, add_test, approval, approve, approved_system, call,
-                     complete_draft, read, refused, reopen, run_all_tests, send_back, submit, token_of,
-                     two_approved_versions)
+                     complete_draft, forge_approver, named, read, refused, reopen, run_all_tests, send_back, submit,
+                     token_of, two_approved_versions)
 
 CONFLICT = "You worked on this version, so someone else has to approve it."
 
 
-def refuse_approver(version, actor):
+def refuse_approver(database, version, actor):
+    """The worker is made the version's approver by a forged role event, so that the "worked on it"
+    rule, the second guard, is what refuses them. Its control approves on a system of its own: the
+    history check rightly reports the forged event."""
+    forge_approver(database, version, actor)
     answer = refused(403, "approver_conflict", "POST", f"/versions/{version}/approve", actor,
                      approval(version))
     assert answer["message"] == CONFLICT
@@ -47,37 +51,46 @@ def test_a_second_approval_supersedes_the_first():
 
 # --- Check 3: who may not approve --------------------------------------------------------
 
-def test_the_one_who_only_opened_the_version_cannot_approve_it():
-    """Red if the opening of the version stops counting as work on it."""
+def opened_by_olga():
     draft = approved_system()
     version = reopen(draft.system, actor="olga")["id"]
     run_all_tests(version, "alice")
     submit(version, "alice")
-
-    refuse_approver(version, "olga")
-    approve(version, "carol")
+    return version
 
 
-def test_one_who_ever_submitted_cannot_approve():
-    """Red if worked_on() leaves out submitters, or counts sending back."""
+def test_the_one_who_only_opened_the_version_cannot_approve_it(database):
+    """Red if the opening of the version stops counting as work on it."""
+    refuse_approver(database, opened_by_olga(), "olga")
+    approve(opened_by_olga(), "carol")
+
+
+def submitted_by_sam():
     draft = complete_draft()
     submit(draft.version, "sam")
     send_back(draft.version, "bob")
     submit(draft.version, "alice")
-
-    refuse_approver(draft.version, "sam")
-    approve(draft.version, "bob")
+    return draft.version
 
 
-def test_one_who_changed_content_cannot_approve_even_after_it_was_overwritten():
-    """Red if worked_on() leaves out the actors of content events."""
+def test_one_who_ever_submitted_cannot_approve(database):
+    """Red if worked_on() leaves out submitters, or counts sending back."""
+    refuse_approver(database, submitted_by_sam(), "sam")
+    approve(submitted_by_sam(), "bob")
+
+
+def overwritten_chris():
     draft = complete_draft()
     call("PATCH", f"/risks/{draft.risk}", "chris", {"hazard": "A first wording"})
     call("PATCH", f"/risks/{draft.risk}", "alice", {"hazard": "The final wording"})
     submit(draft.version)
+    return draft.version
 
-    refuse_approver(draft.version, "chris")
-    approve(draft.version, "carol")
+
+def test_one_who_changed_content_cannot_approve_even_after_it_was_overwritten(database):
+    """Red if worked_on() leaves out the actors of content events."""
+    refuse_approver(database, overwritten_chris(), "chris")
+    approve(overwritten_chris(), "carol")
 
 
 def dana_writes_risk(draft):
@@ -103,22 +116,25 @@ def dana_writes_purpose(draft):
 @pytest.mark.parametrize("write", [dana_writes_risk, dana_writes_measure, dana_writes_test,
                                    dana_writes_note, dana_writes_purpose],
                          ids=["risk", "measure", "test", "note", "purpose"])
-def test_the_last_author_of_something_carried_over_cannot_approve(write):
+def test_the_last_author_of_something_carried_over_cannot_approve(database, write):
     """Red if worked_on() leaves out that kind of last author, or copying loses it."""
-    draft = complete_draft()
-    write(draft)
-    submit(draft.version)
-    approve(draft.version, "bob")
-    version = reopen(draft.system, actor="olga")["id"]
-    run_all_tests(version, "olga")
-    submit(version, "olga")
+    def carried_over():
+        draft = complete_draft()
+        write(draft)
+        submit(draft.version)
+        approve(draft.version, "bob")
+        version = reopen(draft.system, actor="olga")["id"]
+        run_all_tests(version, "olga")
+        submit(version, "olga")
+        return version
 
-    refuse_approver(version, "dana")  # dana did nothing in this version
-    approve(version, "carol")
+    refuse_approver(database, carried_over(), "dana")  # dana did nothing in this version
+    approve(carried_over(), "carol")
 
 
-def test_setting_the_purpose_at_creation_counts_in_later_versions():
+def test_setting_the_purpose_at_creation_counts_in_later_versions(database):
     """Red if creating a system stops recording who wrote the purpose."""
+    named("erin", "erin", admin=True)  # only an admin records a system
     created = call("POST", "/systems", "erin", {"name": "CV ranking", "intended_purpose": "Rank applications"})
     version = created["version"]["id"]
     notes = {"misuse_note": "m", "interaction_note": "i", "deployer_note": "d", "vulnerable_note": "v"}
@@ -135,7 +151,7 @@ def test_setting_the_purpose_at_creation_counts_in_later_versions():
     run_all_tests(later, "olga")
     submit(later, "olga")
 
-    refuse_approver(later, "erin")
+    refuse_approver(database, later, "erin")
 
 
 # --- Check 4 -----------------------------------------------------------------------------
@@ -200,8 +216,9 @@ def test_every_other_state_move_is_refused(state, move):
     """Red if that move stops checking the state it starts from."""
     version = in_state(state).version
     body = {"submit": None, "request-changes": {"reason": "again"}, "approve": approval(version)}[move]
+    actor = "alice" if move == "submit" else "bob"  # its writer submits, its approver decides
 
-    refused(409, "wrong_state", "POST", f"/versions/{version}/{move}", "bob", body)
+    refused(409, "wrong_state", "POST", f"/versions/{version}/{move}", actor, body)
 
     assert read(version)["state"] == state
 

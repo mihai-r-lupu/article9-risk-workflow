@@ -4,7 +4,7 @@ import json
 
 from psycopg.types.json import Json
 
-from . import content, db, signoff
+from . import content, db, roles, signoff
 
 START = "0" * 64  # the "previous hash" of a system's first event
 HASHED = ("system_id", "version_id", "actor", "actor_name", "action", "data", "at", "previous_hash")
@@ -22,6 +22,8 @@ STEPS = {
     "version_approved": ("in_review", "approved"),
     "version_superseded": ("approved", "superseded"),
 }
+# The actions that neither need nor change a version state, whatever version their event names.
+NO_STATE = {roles.GIVEN, roles.REMOVED}
 # What the data of these actions always carries. Every event's data is an object.
 ALWAYS = {
     "system_created": ("number",), "version_opened": ("number",),
@@ -52,8 +54,12 @@ def record(cursor, version, actor, action, data) -> None:
 
 def replay(events):
     """Each version's state as its events lead to it, or the first event that could not happen."""
-    states, numbers = {}, {}
+    states, numbers, impossible = {}, {}, roles.walk(events).impossible
     for event in events:
+        if event["id"] == impossible:
+            return None, f"Event {event['id']} could not have happened at that point."
+        if event["action"] in NO_STATE:
+            continue
         before, after = STEPS.get(event["action"], ("draft", "draft"))
         data = event["data"]
         complete = isinstance(data, dict) and set(ALWAYS.get(event["action"], ())) <= data.keys()
@@ -124,4 +130,9 @@ def verify(cursor, system_id) -> dict:
             return broken(f"The approved_by of version {version['number']} differs from its approval event.")
         if fault := signoff.broken_rule(cursor, version, event["actor"]):
             return broken(f"Version {version['number']} was approved {fault}.")
+    unheld = roles.walk(events).unheld
+    for version in signed_off:
+        if approvals[version["id"]]["id"] in unheld:
+            return broken(
+                f"Version {version['number']} was approved by someone who was not its approver at the time.")
     return {"ok": True, "events": len(events)}

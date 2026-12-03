@@ -14,6 +14,7 @@ not amend Article 9. It moved the high-risk obligations to 2 December 2027 (Anne
 
 - You record an AI system. Version 1 opens as a draft.
 - People sign in with their own accounts. An admin creates and disables them; accounts are never deleted.
+- On each AI system a person is a writer or an approver, never both. An admin records systems and gives the roles.
 - A draft holds the intended purpose, five notes, and risks. A risk holds measures and tests.
   A test holds a pass mark and its runs.
 - A draft can be submitted only when its list of gaps is empty.
@@ -59,8 +60,12 @@ curl -s http://127.0.0.1:8000/systems -H "Authorization: Bearer $TOKEN" -H 'Cont
   -d '{"name": "CV ranking", "intended_purpose": "Rank job applications"}'
 ```
 
-The answer carries version 1, with its list of gaps. Interactive documentation:
-<http://127.0.0.1:8000/docs>.
+The answer carries version 1, with its list of gaps. Nobody can work on it yet: an admin gives
+each person a role on the system, and nobody can give themselves one. Create two more accounts
+with `POST /accounts`; each person chooses a password with their own setup code. Then give one
+of them the writer role and the other the approver role with `POST /systems/{id}/roles`. The
+writer fills in the draft and submits it, and the approver signs it off. Interactive
+documentation: <http://127.0.0.1:8000/docs>.
 
 ## Tests
 
@@ -87,7 +92,10 @@ test creates a schema of its own and drops it afterwards. Without it they start 
 | `POST /accounts/{id}/setup-code` | Admin: a new setup code, for an account with no password yet |
 | `POST /accounts/{id}/disable` | Admin: disable an account |
 | `GET /systems` | Every system with its versions and their states |
-| `POST /systems` | Record a system (`name`, `intended_purpose`) and open version 1 |
+| `POST /systems` | Admin: record a system (`name`, `intended_purpose`) and open version 1 |
+| `GET /systems/{id}/roles` | Who holds which role on a system |
+| `POST /systems/{id}/roles` | Admin: give a person a role on a system (`account_id`, `role`: `writer` or `approver`) |
+| `POST /systems/{id}/roles/{account_id}/remove` | Admin: remove a person's role on a system |
 | `POST /systems/{id}/versions` | Reopen: a new draft copied from the approved version (`reason`) |
 | `GET /versions/{id}` | Content, state, gaps, set-aside items, approval and fingerprint |
 | `PATCH /versions/{id}` | Change the intended purpose or a note (`intended_purpose`, `misuse_note`, `interaction_note`, `deployer_note`, `vulnerable_note`, `post_market_note`) |
@@ -113,8 +121,8 @@ test creates a schema of its own and drops it afterwards. Without it they start 
 Every refusal has the shape `{"code": …, "message": …}`; a refused submit or approval for
 incompleteness also lists `gaps`, and a refused approval for set-aside items lists `missing`.
 Statuses: 400 the body cannot be read, 401 not signed in, or a failed sign-in or setup,
-403 not allowed for you (an admin's action, the approver worked on the version, or a wrong current
-password), 404 unknown record, 409 not allowed as things stand, 422 invalid input,
+403 not allowed for you (an admin's action, a role you do not hold on this system, the approver
+worked on the version, or a wrong current password), 404 unknown record, 409 not allowed as things stand, 422 invalid input,
 429 too many failed sign-ins.
 
 ## Rules
@@ -148,6 +156,30 @@ Article 9 does not require any of this; a service that several people use does.
 - The history records the account, and its name at the time, of every change to a system's
   records. Creating or disabling accounts and changing passwords are not in it. The approval rule
   compares accounts, not names: two people called Bob are two people.
+
+### Roles on each AI system
+
+Article 9 does not require roles. Keeping the people who write an assessment apart from the people
+who sign it off is our design choice.
+
+- An admin records each AI system and gives people a role on it: writer or approver. Nobody can
+  give themselves a role, admins included.
+- A writer opens versions, changes drafts, records test runs and submits. An approver sends a
+  version back or approves it. Every signed-in account can read every system; reading needs no
+  role.
+- On one system a person is a writer or an approver, never both, and never one after having acted
+  as the other. Someone who has written anything on a system can never become its approver.
+  Someone who has approved or sent back a version can never become its writer. A role given by
+  mistake can be changed while the person has not used it.
+- The admin who records a system writes its intended purpose, so that admin can never be its
+  approver.
+- Each request is checked against the roles at that moment: a removed role stops working at once.
+  A refusal names the role that is missing.
+- Each role given, changed or removed is an event in the system's history: who did it, for whom,
+  and the role before and after.
+- The history check confirms that each role change was allowed when it was made, and that each
+  approval came from someone who held the approver role at that moment.
+- The rule that nobody approves a version they worked on stays, as a second guard.
 
 ### Gaps that block submission
 
@@ -249,7 +281,7 @@ Article 9 does not require any of this; a service that several people use does.
 - Completeness is not compliance. The list of gaps is our reading of Article 9 and needs a legal expert's confirmation.
 - An admin who creates an account sees its setup code and could use it first, then act in the person's name. The person would find they cannot choose a password. Invitations sent by email are not built.
 - A forgotten password cannot be reset yet, by email or by an admin. A disabled account cannot be enabled again, and its email cannot be used for a new one.
-- There are no roles yet: every signed-in account can do everything except manage accounts.
+- Roles are fixed: writer and approver on each system. There are no custom roles, no viewer role (every account reads every system) and no approval in several steps.
 - The sign-in limit counts the address that connects to the service. Behind a proxy every sign-in comes from the proxy's address, and the limit then holds for everyone at once. Behind a proxy you trust, start uvicorn without `--no-proxy-headers` and with `--forwarded-allow-ips` set to the proxy's address.
 - Someone with many addresses gets 5 tries per email from each, every 15 minutes. Everyone behind one shared address shares its limit.
 - There is no second sign-in factor.
@@ -257,9 +289,9 @@ Article 9 does not require any of this; a service that several people use does.
 - The history detects an edited or removed event. It may not detect the newest events being removed. It cannot detect someone with database administrator rights rewriting it from any point onward with new hashes, or someone who can write to the database adding false events that follow the rules, or changing a version's content, including who it says last wrote each text and record, before it is approved.
 - The service cannot know whether a result was already known when a pass mark was typed.
 - Article 9(8) speaks of prior defined metrics and probabilistic thresholds. The service stores one number and a direction; it does not check that the number is a suitable threshold.
-- For text and records carried into a new version, the approval rule looks only at who changed each one last. If someone else later edits what you wrote, you may be able to approve it.
 - A version opened by mistake cannot be discarded. Until it is completed and approved, no other version can be opened.
 - A result counts as repeated only when its value and evidence reference both match one in an earlier version. A changed number or a renamed report is not noticed.
 - The service checks that each set-aside item has a reason, not that the reason is sound.
 - The history check holds every signed-off version to the sign-off rules as they are today. A later change to those rules can flag an older approval.
 - A withdrawn test is linked only to tests added to the same risk. A risk withdrawn and added again is listed, but not linked.
+- The history check cannot confirm that a role was given by an admin, or to an account that was not disabled: neither is in the history.

@@ -7,7 +7,8 @@ import psycopg
 import pytest
 
 from helpers import (PASSWORD, account, account_id, approval, approve, bearer, call, client, complete_draft,
-                     create_account, events, named, read, refused, rows, send, set_up, sign_in, sql, submit, verify)
+                     create_account, events, forge_approver, named, read, refused, rows, send, set_up, sign_in, sql,
+                     submit, verify)
 from test_concurrency import outcomes, race
 
 SETUP_FAILED = {"code": "setup_failed",
@@ -276,20 +277,23 @@ def two_bobs():
     return named("bob-1", "Bob"), named("bob-2", "Bob")
 
 
-def test_two_accounts_with_one_name_are_two_people():
+def test_two_accounts_with_one_name_are_two_people(database):
     """Red if the approver rule compares names."""
     first, second = two_bobs()
-    draft = complete_draft("bob-1")
+    refused_draft = complete_draft("bob-1")
+    submit(refused_draft.version, "bob-1")
+    forge_approver(database, refused_draft.version, "bob-1")  # so the "worked on it" rule is what refuses
+    url = f"/versions/{refused_draft.version}/approve"
+    refused(403, "approver_conflict", "POST", url, "bob-1", approval(refused_draft.version))
+    draft = complete_draft("bob-1")  # the forged role is rightly reported: the approval gets a system of its own
     submit(draft.version, "bob-1")
-    url = f"/versions/{draft.version}/approve"
 
-    refused(403, "approver_conflict", "POST", url, "bob-1", approval(draft.version))
     approve(draft.version, "bob-2")
 
     assert read(draft.version)["approval"]["approved_by"] == second["id"]
     assert verify(draft.system)["ok"] is True
     by_whom = {(e["action"], e["actor"], e["actor_name"]) for e in events(draft.system)}
-    assert ("system_created", first["id"], "Bob") in by_whom
+    assert ("version_submitted", first["id"], "Bob") in by_whom  # the helpers' admin records the system now
     assert ("version_approved", second["id"], "Bob") in by_whom
 
 
@@ -328,14 +332,14 @@ def test_an_approver_disabled_later_stays_on_the_approval():
 
 def test_a_name_in_a_header_means_nothing():
     """Red if X-Actor names anyone."""
-    who = account("alice")
+    who = account("admin")  # only an admin records a system
     body = {"name": "CV ranking", "intended_purpose": "Rank job applications"}
 
-    unsigned = client.post("/systems", json=body, headers={"X-Actor": "alice"})
+    unsigned = client.post("/systems", json=body, headers={"X-Actor": "admin"})
     made = client.post("/systems", json=body, headers={**bearer(who["token"]), "X-Actor": "mallory"})
 
     assert (unsigned.status_code, made.status_code) == (401, 201)
-    assert [(e["actor"], e["actor_name"]) for e in events(made.json()["id"])] == [(who["id"], "alice")]
+    assert [(e["actor"], e["actor_name"]) for e in events(made.json()["id"])] == [(who["id"], "admin")]
 
 
 # --- Check 11: no answer carries a secret ------------------------------------------------

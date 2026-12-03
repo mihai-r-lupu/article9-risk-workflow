@@ -46,7 +46,7 @@ def test_a_change_of_something_unknown_is_a_published_404_or_422(change):
 
 def test_an_incomplete_new_system_is_a_published_422():
     """Red if the 422 is not listed for the route."""
-    refused(422, "invalid_input", "POST", "/systems", "alice", {})
+    refused(422, "invalid_input", "POST", "/systems", "admin", {})  # only an admin gets past 403 to it
 
 
 WITH_A_BODY = {
