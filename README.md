@@ -11,6 +11,7 @@ not amend Article 9. It moved the high-risk obligations to 2 December 2027 (Anne
 ## What it does
 
 - You record an AI system. Version 1 opens as a draft.
+- People sign in with their own accounts. An admin creates and disables them; accounts are never deleted.
 - A draft holds the intended purpose, five notes, and risks. A risk holds measures and tests.
   A test holds a pass mark and its runs.
 - A draft can be submitted only when its list of gaps is empty.
@@ -30,21 +31,34 @@ docker compose up -d                 # PostgreSQL 16; schema.sql is applied on f
 python3.12 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 export DATABASE_URL=postgresql://art9:art9@localhost:5432/art9
-uvicorn app.main:app
+uvicorn app.main:app --no-proxy-headers
 ```
 
 With your own PostgreSQL: create an empty database, set `DATABASE_URL` to it, run
 `psql "$DATABASE_URL" -f schema.sql`, then install and start as above.
 
-Interactive documentation: <http://127.0.0.1:8000/docs>. Every request that changes something
-needs an `X-Actor` header with your name.
+In a second terminal, activate the same virtual environment and export the same `DATABASE_URL`.
+Then create the company and its first admin; the command prints a one-time setup code.
 
 ```sh
-curl -s http://127.0.0.1:8000/systems -H 'X-Actor: alice' -H 'Content-Type: application/json' \
+python -m app.first_admin --company Acme --email alice@example.com --name Alice
+```
+
+Choose the admin's password with that code, sign in, and send the token with every other request.
+
+```sh
+CODE=PASTE_THE_SETUP_CODE_HERE
+curl -s http://127.0.0.1:8000/accounts/setup -H 'Content-Type: application/json' \
+  -d '{"email": "alice@example.com", "setup_code": "'"$CODE"'", "password": "a long passphrase of your own"}'
+TOKEN=$(curl -s http://127.0.0.1:8000/sign-in -H 'Content-Type: application/json' \
+  -d '{"email": "alice@example.com", "password": "a long passphrase of your own"}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
+curl -s http://127.0.0.1:8000/systems -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"name": "CV ranking", "intended_purpose": "Rank job applications"}'
 ```
 
-The answer carries version 1, with its list of gaps.
+The answer carries version 1, with its list of gaps. Interactive documentation:
+<http://127.0.0.1:8000/docs>.
 
 ## Tests
 
@@ -61,6 +75,15 @@ test creates a schema of its own and drops it afterwards. Without it they start 
 
 | Method and path | What it does |
 |---|---|
+| `POST /sign-in` | Sign in (`email`, `password`); returns a token |
+| `POST /sign-out` | End this token |
+| `POST /accounts/setup` | Choose your first password with a setup code (`email`, `setup_code`, `password`) |
+| `GET /me` | Your account |
+| `POST /me/password` | Change your password (`current_password`, `new_password`); returns a new token |
+| `GET /accounts` | The accounts of your company |
+| `POST /accounts` | Admin: create an account (`email`, `name`, `admin`); returns its setup code |
+| `POST /accounts/{id}/setup-code` | Admin: a new setup code, for an account with no password yet |
+| `POST /accounts/{id}/disable` | Admin: disable an account |
 | `GET /systems` | Every system with its versions and their states |
 | `POST /systems` | Record a system (`name`, `intended_purpose`) and open version 1 |
 | `POST /systems/{id}/versions` | Reopen: a new draft copied from the approved version (`reason`) |
@@ -87,14 +110,41 @@ test creates a schema of its own and drops it afterwards. Without it they start 
 
 Every refusal has the shape `{"code": …, "message": …}`; a refused submit or approval for
 incompleteness also lists `gaps`, and a refused approval for set-aside items lists `missing`.
-Statuses: 400 the body is not UTF-8 text or is nested too deeply, 401 no name,
-403 the approver worked on the version, 404 unknown record,
-409 not allowed as things stand, 422 invalid input.
+Statuses: 400 the body cannot be read, 401 not signed in, or a failed sign-in or setup,
+403 not allowed for you (an admin's action, the approver worked on the version, or a wrong current
+password), 404 unknown record, 409 not allowed as things stand, 422 invalid input,
+429 too many failed sign-ins.
 
 ## Rules
 
 Each rule either quotes the words of Article 9 it serves, or says that it is our own choice.
 "Live" means not withdrawn. "In scope" means not marked outside Article 9 scope.
+
+### Accounts and sign-in
+
+Article 9 does not require any of this; a service that several people use does.
+
+- Each person signs in with their own account: an email and a password. The password is stored
+  only as an Argon2id hash.
+- An admin creates an account and gets a setup code for it, valid for 7 days and usable once. The
+  person uses it to choose their own password. An admin can issue a new code to an account that
+  has not chosen a password yet.
+- A password has at least 8 characters, any characters, and is kept exactly as typed. Passwords
+  on a list of at least 3,000 common ones are refused.
+- Signing in returns a token. It ends an hour after its last use, ten hours after sign-in, at
+  sign-out, at a new sign-in sent with it, or when the account is disabled. An account may be
+  signed in several times at once.
+- A failed sign-in gets the same answer, and takes as long, whether or not the account exists.
+- After 5 failed sign-ins for one email from one address within 15 minutes, that address must
+  wait to try that email again. After 20 failed sign-ins from one address within 15 minutes, for
+  any emails, that address must wait. Someone signing in from another address is not affected, so
+  nobody can lock the owner out from elsewhere. A wrong current password, when changing a
+  password, counts the same way.
+- Changing a password ends every sign-in of the account and returns a new token.
+- Accounts are disabled, never deleted, so every approval keeps its approver. Nobody can disable
+  their own account, and disables run one at a time, so a company always keeps an admin.
+- The history records the account and its name at the time of every action. The approval rule
+  compares accounts, not names: two people called Bob are two people.
 
 ### Gaps that block submission
 
@@ -194,7 +244,12 @@ Each rule either quotes the words of Article 9 it serves, or says that it is our
 ## Limits
 
 - Completeness is not compliance. The list of gaps is our reading of Article 9 and needs a legal expert's confirmation.
-- Identity comes from a request header. Anyone can send any name, so this is not access control.
+- An admin who creates an account sees its setup code and could use it first, then act in the person's name. The person would find they cannot choose a password. Invitations sent by email are not built.
+- A forgotten password cannot be reset yet, by email or by an admin. A disabled account cannot be enabled again, and its email cannot be used for a new one.
+- There are no roles yet: every signed-in account can do everything except manage accounts.
+- The sign-in limit counts the address that connects to the service. Behind a proxy every sign-in comes from the proxy's address, and the limit then holds for everyone at once. Behind a proxy you trust, start uvicorn without `--no-proxy-headers` and with `--forwarded-allow-ips` set to the proxy's address.
+- Someone with many addresses gets 5 tries per email from each, every 15 minutes. Everyone behind one shared address shares its limit.
+- There is no second sign-in factor.
 - There is no separation between customers' data.
 - The history detects an edited or removed event. It may not detect the newest events being removed. It cannot detect someone with database administrator rights rewriting it from any point onward with new hashes, or someone who can write to the database adding false events that follow the rules, or changing a version's content, including who it says last wrote each text and record, before it is approved.
 - The service cannot know whether a result was already known when a pass mark was typed.
