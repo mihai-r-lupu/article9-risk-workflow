@@ -338,7 +338,8 @@ def test_a_result_sends_a_version_in_review_back_and_is_added_so_the_approver_re
     back = seen["changes_requested"]
     assert (back["by"], back["by_key"], back["by_name"], back["reason"]) == (
         None, key["id"], "bias monitor", "New result from bias monitor.")
-    assert only_test(draft.version)["runs"][-1]["id"] == sent["run"]
+    last = only_test(draft.version)["runs"][-1]["id"]
+    assert last == sent["run"], f"the version's last run is {last}, not the result's run {sent['run']}"
     refused(409, "wrong_state", "POST", f"/versions/{draft.version}/approve", "bob", quoted)
     submit(draft.version)
     refused(409, "stale_fingerprint", "POST", f"/versions/{draft.version}/approve", "bob", quoted)
