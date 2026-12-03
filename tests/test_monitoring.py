@@ -12,10 +12,10 @@ import psycopg
 import pytest
 
 from helpers import (RISK, accepted, account, account_id, add_run, add_test, approval, approve, approved_system,
-                     bearer, broken, call, client, complete_draft, events, forge, gap_codes, keyed, named, new_key,
-                     new_system, now, printable, read, record, refused, reopen, result_body, rows, run_all_tests,
-                     send, send_incident, send_result, set_aside, shifted, sql, submit, two_approved_versions,
-                     verify)
+                     bearer, broken, call, client, complete_draft, events, forge, gap_codes, give_role, keyed, named,
+                     new_key, new_system, now, printable, read, record, refused, reopen, result_body, rows,
+                     run_all_tests, send, send_incident, send_result, set_aside, shifted, sql, submit,
+                     two_approved_versions, verify)
 from test_concurrency import outcomes, race
 from test_sign_in import closed_routes
 
@@ -660,7 +660,10 @@ def test_what_a_key_does_never_counts_as_anyones_work(approver):
     answered(send_incident(key))
     answered(send_result(key, draft.test, value=0.6))
 
-    approved = approve_opened(opened, "bob" if approver == "bob" else "keyadmin")
+    who = "bob" if approver == "bob" else "keyadmin"
+    # Roles' rule: the approver role goes only to someone who never wrote on the system.
+    assert give_role(draft.system, who, "approver"), f"{who} could not be given the approver role"
+    approved = approve_opened(opened, who)
 
     assert approved["state"] == "approved"
     keyed_events = [by_key(event) for event in events(draft.system) if event["actor_key"] is not None]
@@ -718,14 +721,22 @@ def test_the_database_refuses_a_row_by_both_an_account_and_a_key_or_by_neither(d
 
 # --- Check 15: the history check knows what a key can do ---------------------------------
 
-@pytest.mark.parametrize("action", ["version_submitted", "version_approved", "risk_added"])
-def test_an_event_by_a_key_that_a_key_cannot_make_is_reported(database, action):
-    """Red if the history check does not look at what a key did."""
+CANNOT = "Event {} was made by a monitoring key, which cannot do that."
+COULD_NOT = "Event {} could not have happened at that point."
+
+
+@pytest.mark.parametrize("action, data, problem", [
+    ("version_submitted", {}, CANNOT), ("version_approved", {}, CANNOT), ("risk_added", {}, CANNOT),
+    ("result_kept", ["not", "an", "object"], COULD_NOT),
+], ids=["version_submitted", "version_approved", "risk_added", "result_kept-whose-data-is-no-object"])
+def test_an_event_a_key_could_not_have_made_is_reported(database, action, data, problem):
+    """Red if the history check does not look at what a key did, or skips the data of an action
+    that changes no version state."""
     draft = complete_draft()
     key = new_key(draft.system)
-    event = forge(database, draft.version, action, {}, key=key)
+    event = forge(database, draft.version, action, data, key=key)
 
-    assert verify(draft.system) == broken(f"Event {event} was made by a monitoring key, which cannot do that.")
+    assert verify(draft.system) == broken(problem.format(event))
 
 
 # --- Check 16: what /docs shows ----------------------------------------------------------
