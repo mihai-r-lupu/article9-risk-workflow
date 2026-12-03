@@ -222,6 +222,7 @@ def set_up(email, code, password=PASSWORD):
 
 def ready(email, code, account_id=None):
     """Choose the password with the setup code, and sign in."""
+    __tracebackhide__ = True  # pytest would print the arguments, and one is the setup code
     response = set_up(email, code)
     assert response.status_code == 204, f"setup of {email}: {response.status_code} {response.text}"
     token = token_of(email)
