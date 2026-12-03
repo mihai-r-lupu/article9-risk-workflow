@@ -17,6 +17,7 @@ LIFE = timedelta(hours=10)  # and this long after sign-in whatever the use
 WINDOW = timedelta(minutes=15)  # how long a failed sign-in counts
 PER_EMAIL, PER_ADDRESS = 5, 20  # failures within the window before an address has to wait
 OPEN = {("POST", "/sign-in"), ("POST", "/accounts/setup")}  # the routes that ask for no token
+SENDING = {("POST", "/monitoring/results"), ("POST", "/monitoring/incidents")}  # a monitoring key's, not a token
 SHOWN = ("id", "email", "name", "admin", "created_by", "created_at", "disabled_by", "disabled_at")
 # What a setup code can still be used for. One definition, asked before and again while using it.
 REDEEMABLE = ("email_key = %s AND setup_code_hash = %s AND setup_code_expires_at > %s "
@@ -44,12 +45,13 @@ def unauthenticated():
 
 
 def signed_in(request: Request, sent: Sent) -> Account | None:
-    """The one place identity is read. Every route asks it, unless the route is in OPEN.
+    """The one place a person's token is read. Every route asks it, unless the route is in OPEN or
+    SENDING (those take a monitoring key: `monitoring.sending_key`).
 
     Noting the token's use is a transaction of its own: inside a read's snapshot, two requests
     with one token at the same moment would fail.
     """
-    if (request.method, request.scope["route"].path) in OPEN:
+    if (request.method, request.scope["route"].path) in OPEN | SENDING:
         return None
     if sent:
         now = db.now()

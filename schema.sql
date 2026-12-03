@@ -158,3 +158,57 @@ CREATE TRIGGER events_keep_table BEFORE TRUNCATE ON events
 -- Piece 1b: roles per AI system
 -- A role event belongs to the system, not to a version.
 ALTER TABLE events ALTER COLUMN version_id DROP NOT NULL;
+
+-- Piece 3: the monitoring address
+
+-- A key a monitoring tool sends results and incidents with, for one system. Never deleted.
+CREATE TABLE monitoring_keys (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    system_id  bigint NOT NULL REFERENCES systems,
+    name       text NOT NULL CHECK (name <> ''),
+    digest     text NOT NULL UNIQUE,  -- SHA-256 of the key, which is not stored
+    created_by bigint NOT NULL REFERENCES accounts,
+    created_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL,
+    revoked_by bigint REFERENCES accounts,
+    revoked_at timestamptz
+);
+
+-- Who acted is an account or a monitoring key: exactly one. A key's name at that moment is kept
+-- on the row (for an event, in actor_name), so nothing that reads the history reads the keys.
+ALTER TABLE events ALTER COLUMN actor DROP NOT NULL,
+    ADD COLUMN actor_key bigint REFERENCES monitoring_keys,
+    ADD CONSTRAINT events_one_actor CHECK ((actor IS NULL) <> (actor_key IS NULL));
+ALTER TABLE runs ALTER COLUMN recorded_by DROP NOT NULL,
+    ADD COLUMN sent_by bigint REFERENCES monitoring_keys,
+    ADD COLUMN sent_by_name text,
+    ADD CONSTRAINT runs_one_recorder CHECK ((recorded_by IS NULL) <> (sent_by IS NULL)),
+    ADD CONSTRAINT runs_sender_named CHECK ((sent_by IS NULL) = (sent_by_name IS NULL));
+ALTER TABLE versions ALTER COLUMN opened_by DROP NOT NULL,
+    ADD COLUMN opened_by_key bigint REFERENCES monitoring_keys,
+    ADD CONSTRAINT versions_one_opener CHECK ((opened_by IS NULL) <> (opened_by_key IS NULL));
+
+-- Part of its version's content; not copied to later versions.
+CREATE TABLE incidents (
+    id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    version_id   bigint NOT NULL REFERENCES versions,
+    incident_id  text NOT NULL CHECK (incident_id <> ''),  -- the tool's own id
+    summary      text NOT NULL CHECK (summary <> ''),
+    sent_by      bigint NOT NULL REFERENCES monitoring_keys,
+    sent_by_name text NOT NULL,
+    received_at  timestamptz NOT NULL CHECK (isfinite(received_at))
+);
+
+-- Every result and incident a system took, by the tool's own id: what decides "the same
+-- contents", the version it went to, and the first answer, given again to the same contents.
+CREATE TABLE monitoring_sends (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    system_id  bigint NOT NULL REFERENCES systems,
+    kind       text NOT NULL CHECK (kind IN ('result', 'incident')),
+    sent_id    text NOT NULL CHECK (sent_id <> ''),  -- result_id or incident_id, at most 200 characters
+    contents   json NOT NULL,
+    version_id bigint NOT NULL REFERENCES versions,
+    status     integer NOT NULL,
+    answer     json NOT NULL,
+    UNIQUE (system_id, kind, sent_id)
+);

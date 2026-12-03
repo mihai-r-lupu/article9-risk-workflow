@@ -17,7 +17,9 @@ from helpers import (PASSWORD, account, bearer, call, client, client_at, counted
                      rows, send, set_up, sign_in, sql, token_of)
 from test_concurrency import outcomes, race
 
-OPEN = {("POST", "/sign-in"), ("POST", "/accounts/setup")}
+# The last two take a monitoring key, not a token: test_monitoring check 2.
+OPEN = {("POST", "/sign-in"), ("POST", "/accounts/setup"),
+        ("POST", "/monitoring/results"), ("POST", "/monitoring/incidents")}
 DOCUMENTATION = {"/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"}
 FAILED = {"code": "sign_in_failed",
           "message": "Sign-in failed: the email or password is wrong, or this account cannot sign in."}

@@ -12,6 +12,7 @@ TEXT_FIELDS = (
     "deployer_note", "vulnerable_note", "post_market_note",
 )
 PASS_MARK = ("metric", "comparator", "threshold")
+INCIDENT = ("id", "incident_id", "summary", "sent_by", "sent_by_name", "received_at")
 
 
 def plain(value):
@@ -31,6 +32,18 @@ def digest(value) -> str:
     """SHA-256 of one canonical JSON spelling of the value."""
     text = json.dumps(plain(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def sent(row) -> dict:
+    """A run or an incident as a read shows it: the key that sent it, by id and name, or None."""
+    row = dict(row)
+    name = row.pop("sent_by_name")
+    row["sent_by"] = None if row["sent_by"] is None else {"id": row["sent_by"], "name": name}
+    return row
+
+
+def incident(row) -> dict:
+    return sent({name: row[name] for name in INCIDENT})
 
 
 def passes(test, value) -> bool:
@@ -59,10 +72,11 @@ def read(cursor, version) -> dict:
         "WHERE r.version_id = %s ORDER BY u.run_at, u.id",
         version["id"],
     )
+    incidents = db.many(cursor, "SELECT * FROM incidents WHERE version_id = %s ORDER BY id", version["id"])
 
     runs_of, measures_of, tests_of = defaultdict(list), defaultdict(list), defaultdict(list)
     for run in runs:
-        runs_of[run.pop("test_id")].append(run)
+        runs_of[run.pop("test_id")].append(sent(run))
     for measure in measures:
         measures_of[measure.pop("risk_id")].append(measure)
     for test in tests:
@@ -83,6 +97,7 @@ def read(cursor, version) -> dict:
         **{name: version[name] for name in TEXT_FIELDS},
         "text_changed_by": version["text_changed_by"],
         "risks": risks,
+        "incidents": [incident(row) for row in incidents],
     })
 
 

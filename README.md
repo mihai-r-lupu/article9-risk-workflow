@@ -21,6 +21,7 @@ not amend Article 9. It moved the high-risk obligations to 2 December 2027 (Anne
 - Someone who did not work on the version approves it, quoting the fingerprint of what they read.
 - A later review opens a new version, copied from the approved one. Test runs are not copied.
 - Every change is written to a hash-chained history that can be checked.
+- A monitoring tool sends test results and incidents with a key of its own. A failing result or an incident opens a new version, or goes into the one being worked on.
 
 States: `draft → in_review → approved → superseded`, and `in_review → draft` when changes are
 requested.
@@ -117,6 +118,11 @@ test creates a schema of its own and drops it afterwards. Without it they start 
 | `GET /reviews/due` | Approved versions whose next review date is today or earlier (UTC) |
 | `GET /systems/{id}/events` | The history of a system |
 | `GET /systems/{id}/history/verify` | Check the history and the signed-off versions |
+| `POST /systems/{id}/monitoring-keys` | Admin: a key for a monitoring tool (`name`, `days`); returns the key, shown once |
+| `GET /systems/{id}/monitoring-keys` | The system's monitoring keys, never the keys themselves |
+| `POST /monitoring-keys/{id}/revoke` | Admin: revoke a key |
+| `POST /monitoring/results` | With a monitoring key: send a result (`test`, `value`, `measured_at`, `result_id`) |
+| `POST /monitoring/incidents` | With a monitoring key: report an incident (`summary`, `incident_id`) |
 
 Every refusal has the shape `{"code": …, "message": …}`; a refused submit or approval for
 incompleteness also lists `gaps`, and a refused approval for set-aside items lists `missing`.
@@ -153,9 +159,10 @@ Article 9 does not require any of this; a service that several people use does.
 - Changing a password ends every sign-in of the account and returns a new token.
 - Accounts are disabled, never deleted, so every approval keeps its approver. Nobody can disable
   their own account, and disables run one at a time, so a company always keeps an admin.
-- The history records the account, and its name at the time, of every change to a system's
-  records. Creating or disabling accounts and changing passwords are not in it. The approval rule
-  compares accounts, not names: two people called Bob are two people.
+- The history records who acted, an account or a monitoring key, and its name at the time, for
+  every change to a system's records. Creating or disabling accounts, creating or revoking
+  monitoring keys, and changing passwords are not in it. The approval rule compares accounts, not
+  names: two people called Bob are two people.
 
 ### Roles on each AI system
 
@@ -276,6 +283,56 @@ who sign it off is our design choice.
   lead to, and each signed-off version must meet the sign-off rules.
   Our design choice, not required by Article 9.
 
+### Monitoring tools
+
+A monitoring tool sends results and incidents with a key of its own. 9(2)(c):
+"the evaluation of other risks possibly arising, based on the analysis of data gathered from the post-market monitoring system referred to in Article 72"
+
+- An admin creates a key for one AI system. It is shown once, stored only as a hash, ends after
+  the number of days chosen (1 to 365) and can be revoked. Any signed-in account can list a
+  system's keys.
+- A key is not an account. It can only send results and incidents for its own system: it cannot
+  read, edit, submit, approve or accept anything, and it never counts as someone who worked on a
+  version. The sending routes answer 401 when the key is missing, unknown, expired or revoked.
+- A result names its test by the test's id in any version of the system; the test's copy in a
+  later version answers to the same id. It gives the value, when the tool measured it, and the
+  tool's own id for the result.
+- When the newest version is approved and none is open, a passing result is kept in the history
+  only, and a failing one opens a new version for post-market data with the result in it. When a
+  draft is open, the result is added to it. When a version is in review, it goes back to draft
+  first, so the approver reads the result before signing.
+- An incident opens a new version for an incident, or is added to the version being worked on; a
+  version in review goes back to draft first. The approval's fingerprint covers the version's
+  incidents. Our design choice, not required by Article 9.
+- A result follows the rules of a typed run (see "Pass marks and runs"). When the newest version
+  is approved and none is open, it must be dated after that approval. A result for a test that
+  was withdrawn, or whose risk was withdrawn, is refused.
+- A failing result refused because it was measured before the newest approval is still kept in
+  the history, so a failure the approver could not have seen is on record.
+  Our design choice, not required by Article 9.
+- Sent again with the same id and the same contents, a result or an incident gets the same
+  answer and adds nothing. Sent again with the same id and other contents, it is refused: the
+  first one stands, and the attempt is kept in the history. Our design choice, not required by
+  Article 9.
+- Every run shows who recorded it: the account that typed it, or the key that sent it, with the
+  time it was measured and the time the service received it.
+- A version opened by a key is on the list of reviews due until it is approved.
+
+Continuing from "Run it": as the admin, create a key for the "CV ranking" system, then report an
+incident with it.
+
+```sh
+SYSTEM=$(curl -s http://127.0.0.1:8000/systems -H "Authorization: Bearer $TOKEN" \
+  | python3 -c 'import json, sys; print([s["id"] for s in json.load(sys.stdin) if s["name"] == "CV ranking"][0])')
+KEY=$(curl -s http://127.0.0.1:8000/systems/$SYSTEM/monitoring-keys -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"name": "bias monitor", "days": 30}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["key"])')
+curl -s http://127.0.0.1:8000/monitoring/incidents -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
+  -d '{"summary": "Complaints from rejected applicants doubled this week.", "incident_id": "ticket-1"}'
+```
+
+The answer says `added`: version 1 is still a draft.
+
 ## Limits
 
 - Completeness is not compliance. The list of gaps is our reading of Article 9 and needs a legal expert's confirmation.
@@ -295,3 +352,10 @@ who sign it off is our design choice.
 - The history check holds every signed-off version to the sign-off rules as they are today. A later change to those rules can flag an older approval.
 - A withdrawn test is linked only to tests added to the same risk. A risk withdrawn and added again is listed, but not linked.
 - The history check cannot confirm that a role was given by an admin, or to an account that was not disabled: neither is in the history.
+- Anyone holding a monitoring key can send results for its system until it expires or is revoked. Requests are not signed, and how often a tool calls is not limited.
+- A result measured before the newest approval but received after it is refused, as a typed run would be. A failing one is kept in the history, but it opens no version: the tool has to measure again for it to count.
+- A tool that sends a new result or incident while a version is in review sends it back each time, so the approval has to come between two sends.
+- A version opened by a wrong result cannot be discarded. A person records a later run, and the approver accepts the failed one with a reason.
+- An incident added to a version opened for another reason adds no gap. The approver sees it in the version.
+- Who created or revoked a monitoring key is kept with the key, not in the tamper-evident history.
+- Nobody is alerted. A version opened by monitoring shows on the list of reviews due.

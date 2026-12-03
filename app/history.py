@@ -7,7 +7,7 @@ from psycopg.types.json import Json
 from . import content, db, roles, signoff
 
 START = "0" * 64  # the "previous hash" of a system's first event
-HASHED = ("system_id", "version_id", "actor", "actor_name", "action", "data", "at", "previous_hash")
+HASHED = ("system_id", "version_id", "actor", "actor_key", "actor_name", "action", "data", "at", "previous_hash")
 APPROVAL_FIELDS = (
     "overall_residual_judgement", "overall_residual_acceptable", "next_review_date",
     "approved_by", "approved_at", "approved_fingerprint", "accepted_set_aside",
@@ -23,7 +23,10 @@ STEPS = {
     "version_superseded": ("approved", "superseded"),
 }
 # The actions that neither need nor change a version state, whatever version their event names.
-NO_STATE = {roles.GIVEN, roles.REMOVED}
+NO_STATE = {roles.GIVEN, roles.REMOVED, "result_kept", "resend_refused", "late_failure_kept"}
+# Exactly what a monitoring key can do.
+KEY_ACTIONS = {"version_opened", "changes_requested", "run_recorded", "incident_reported",
+               "result_kept", "resend_refused", "late_failure_kept"}
 # What the data of these actions always carries. Every event's data is an object.
 ALWAYS = {
     "system_created": ("number",), "version_opened": ("number",),
@@ -31,18 +34,26 @@ ALWAYS = {
 }
 
 
+def by(actor) -> tuple:
+    """(account id, key id) of whoever acts, an account or a monitoring key: exactly one is set."""
+    key = getattr(actor, "key_id", None)  # a key has no account id at all
+    return (None, key) if key is not None else (actor.id, None)
+
+
 def record(cursor, version, actor, action, data) -> None:
-    """Append one event, with the actor's id and the name the account has now.
+    """Append one event, with who acted and the name they have now.
 
     The caller holds the system lock, so the chain cannot fork.
     """
+    account, key = by(actor)
     last = db.one(
         cursor, "SELECT hash FROM events WHERE system_id = %s ORDER BY id DESC LIMIT 1", version["system_id"]
     )
     event = {
         "system_id": version["system_id"],
         "version_id": version["id"],
-        "actor": actor.id,
+        "actor": account,
+        "actor_key": key,
         "actor_name": actor.name,
         "action": action,
         "data": content.plain(data),
@@ -58,13 +69,14 @@ def replay(events):
     for event in events:
         if event["id"] == impossible:
             return None, f"Event {event['id']} could not have happened at that point."
-        if event["action"] in NO_STATE:
-            continue
         before, after = STEPS.get(event["action"], ("draft", "draft"))
         data = event["data"]
         complete = isinstance(data, dict) and set(ALWAYS.get(event["action"], ())) <= data.keys()
-        if not complete or states.get(event["version_id"]) != before:
+        moves = event["action"] not in NO_STATE  # its data is checked all the same
+        if not complete or moves and states.get(event["version_id"]) != before:
             return None, f"Event {event['id']} could not have happened at that point."
+        if not moves:
+            continue
         states[event["version_id"]] = after
         if before is None:
             numbers[event["version_id"]] = data["number"]
@@ -84,7 +96,8 @@ def verify(cursor, system_id) -> dict:
 
     events = db.many(  # data as text: it is read below, where unreadable data is a finding
         cursor,
-        "SELECT id, system_id, version_id, actor, actor_name, action, data::text AS data, at, previous_hash, hash "
+        "SELECT id, system_id, version_id, actor, actor_key, actor_name, action, data::text AS data, at, "
+        "previous_hash, hash "
         "FROM events WHERE system_id = %s ORDER BY id",
         system_id,
     )
@@ -99,6 +112,8 @@ def verify(cursor, system_id) -> dict:
             expected = None
         if event["hash"] != expected:
             return broken(f"Event {event['id']} does not match its hash.")
+        if event["actor_key"] is not None and event["action"] not in KEY_ACTIONS:
+            return broken(f"Event {event['id']} was made by a monitoring key, which cannot do that.")
         previous = event["hash"]
 
     states, problem = replay(events)

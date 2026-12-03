@@ -6,7 +6,6 @@ the rules, change the rows, append the history event. All of it commits together
 
 import json
 from collections import defaultdict
-from datetime import timedelta
 
 import psycopg
 from fastapi import Depends, FastAPI
@@ -15,12 +14,11 @@ from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 from starlette.exceptions import HTTPException
 
-from . import content, db, history, models, roles, sign_in, signoff
+from . import content, db, history, models, monitoring, roles, shared, sign_in, signoff
 from .models import Refused, not_found, refusals
+from .shared import lock_system, require_system
 from .sign_in import Actor, Admin
 
-CLOCK_TOLERANCE = timedelta(seconds=60)  # how far ahead of this server a client's clock may be
-COPIED_TEXTS = ("intended_purpose", "misuse_note", "interaction_note", "deployer_note", "vulnerable_note")
 OWNING_VERSION = {
     "versions": "SELECT id, system_id FROM versions WHERE id = %s",
     "risks": "SELECT v.id, v.system_id FROM versions v JOIN risks r ON r.version_id = v.id WHERE r.id = %s",
@@ -34,13 +32,17 @@ OWNING_VERSION = {
 app = FastAPI(title="Article 9 risk management", dependencies=[Depends(sign_in.signed_in)],
               responses=refusals(401))
 app.include_router(sign_in.router)
+app.include_router(monitoring.router)
 
 
 def openapi():
-    """The open routes ask for no token, so /docs shows none for them."""
+    """The open routes ask for no token, so /docs shows none for them; the sending routes show the key."""
     schema = FastAPI.openapi(app)
     for method, path in sign_in.OPEN:
         schema["paths"][path][method.lower()].pop("security", None)
+    for method, path in sign_in.SENDING:
+        operation = schema["paths"][path][method.lower()]
+        operation["security"] = [scheme for scheme in operation["security"] if "HTTPBearer" not in scheme]
     return schema
 
 
@@ -89,12 +91,6 @@ def unstorable(request, exception):
 
 # --- Locking and the rules shared by writes ----------------------------------------------
 
-def lock_system(cursor, system_id):
-    """Taken first by every write: one writer per system at a time."""
-    if not db.one(cursor, "SELECT id FROM systems WHERE id = %s FOR UPDATE", system_id):
-        raise not_found("system")
-
-
 def locked_version(cursor, table, record_id, actor, role, draft_only=True):
     """Lock the system that owns the record, check the caller's role, then read the owning version.
 
@@ -116,7 +112,7 @@ def writable(cursor, table, record_id, actor):
     version = locked_version(cursor, table, record_id, actor, "writer")
     row = db.one(cursor, f"SELECT * FROM {table} WHERE id = %s", record_id)
     risk = row if table == "risks" else db.one(cursor, "SELECT * FROM risks WHERE id = %s", row["risk_id"])
-    if row["withdrawn_reason"] is not None or risk["withdrawn_reason"] is not None:
+    if shared.withdrawn(row, risk):
         raise Refused(409, "withdrawn", "This record was withdrawn, so it cannot change.")
     return version, row
 
@@ -148,7 +144,7 @@ def changes_requested(cursor, version):
         return None
     event = db.one(
         cursor,
-        "SELECT actor, actor_name, data::text AS data, at FROM events "
+        "SELECT actor, actor_key, actor_name, data::text AS data, at FROM events "
         "WHERE version_id = %s AND action = 'changes_requested' ORDER BY id DESC LIMIT 1",
         version["id"],
     )
@@ -159,8 +155,8 @@ def changes_requested(cursor, version):
         reason.encode()  # fails unless it is a text that an answer can carry
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         reason = None  # the event was not written by this service
-    return content.plain(
-        {"by": event["actor"], "by_name": event["actor_name"], "reason": reason, "at": event["at"]})
+    return content.plain({"by": event["actor"], "by_key": event["actor_key"], "by_name": event["actor_name"],
+                          "reason": reason, "at": event["at"]})
 
 
 def view(cursor, version):
@@ -217,33 +213,7 @@ def reopen(system_id: int, body: models.Reopen, actor: Actor):
         if db.one(cursor, "SELECT 1 FROM versions WHERE system_id = %s AND state IN ('draft', 'in_review')",
                   system_id):
             raise Refused(409, "open_version_exists", "This system already has a version being worked on.")
-        source = db.one(cursor, "SELECT * FROM versions WHERE system_id = %s AND state = 'approved'", system_id)
-        authors = {name: who for name, who in source["text_changed_by"].items() if name in COPIED_TEXTS}
-        version = db.insert(
-            cursor, "versions", system_id=system_id, number=source["number"] + 1, reason=body.reason,
-            opened_by=actor.id, text_changed_by=Jsonb(authors), **{name: source[name] for name in COPIED_TEXTS},
-        )
-        copy_records(cursor, source["id"], version["id"])
-        opened = {"number": version["number"], "copied_from": source["number"],
-                  "content": content.read(cursor, version)}
-        history.record(cursor, version, actor, "version_opened", opened)
-        return view(cursor, version)
-
-
-def copy_records(cursor, old_version_id, new_version_id):
-    """Live records only, each keeping who last changed it. Tests come without their runs."""
-    live = "AND withdrawn_reason IS NULL ORDER BY id"
-
-    def copy(table, row, **changes):
-        values = {name: value for name, value in row.items() if name != "id"}
-        return db.insert(cursor, table, **{**values, **changes})
-
-    for risk in db.many(cursor, f"SELECT * FROM risks WHERE version_id = %s {live}", old_version_id):
-        new_risk = copy("risks", risk, version_id=new_version_id)
-        for measure in db.many(cursor, f"SELECT * FROM measures WHERE risk_id = %s {live}", risk["id"]):
-            copy("measures", measure, risk_id=new_risk["id"])
-        for test in db.many(cursor, f"SELECT * FROM tests WHERE risk_id = %s {live}", risk["id"]):
-            copy("tests", test, risk_id=new_risk["id"], copied_from_id=test["id"])
+        return view(cursor, shared.open_version(cursor, system_id, body.reason, actor))
 
 
 @app.get("/versions/{version_id}", responses=refusals(404, 422))
@@ -286,9 +256,7 @@ def request_changes(version_id: int, body: models.Reason, actor: Actor):
     with db.transaction() as cursor:
         version = locked_version(cursor, "versions", version_id, actor, "approver", draft_only=False)
         require_state(version, "in_review", "sent back")
-        version = db.update(cursor, "versions", version_id, state="draft")
-        history.record(cursor, version, actor, "changes_requested", body.model_dump())
-        return view(cursor, version)
+        return view(cursor, shared.send_back(cursor, version, actor, body.reason))
 
 
 def require_accepted(set_aside, acceptances):
@@ -431,44 +399,32 @@ def record_run(test_id: int, body: models.NewRun, actor: Actor):
     with db.transaction() as cursor:
         version, test = writable(cursor, "tests", test_id, actor)
         received = db.now()
-        if body.run_at < test["pass_mark_set_at"]:
-            raise Refused(422, "run_before_pass_mark", "The run is dated before the pass mark was set.")
-        if body.run_at > received + CLOCK_TOLERANCE:
-            raise Refused(422, "run_in_future", "The run is dated in the future.")
-        if test["copied_from_id"]:
-            source = db.one(
-                cursor,
-                "SELECT v.approved_at FROM versions v JOIN risks r ON r.version_id = v.id "
-                "JOIN tests t ON t.risk_id = r.id WHERE t.id = %s",
-                test["copied_from_id"],
-            )
-            if body.run_at <= source["approved_at"]:
-                raise Refused(422, "run_before_copied_approval",
-                              "This test was copied from an approved version. "
-                              "The run must be dated after that approval.")
-        run = db.insert(cursor, "runs", test_id=test_id, **body.model_dump(),
-                        recorded_by=actor.id, recorded_at=received)
-        history.record(cursor, version, actor, "run_recorded", run)
-        return content.plain({**run, "passed": content.passes(test, run["value"])})
+        shared.check_run(cursor, test, body.run_at, received)
+        return shared.add_run(cursor, version, actor, test, body.value, body.run_at, body.evidence, received)
 
 
 # --- Reviews due and history -------------------------------------------------------------
 
 @app.get("/reviews/due")
 def reviews_due():
+    """Open versions a monitoring key opened, until approved; then approved versions due by date."""
     with db.transaction(snapshot=True) as cursor:
-        return db.many(
+        opened = db.many(
             cursor,
-            "SELECT s.id AS system_id, s.name, v.id AS version_id, v.number, v.next_review_date "
+            "SELECT s.id AS system_id, s.name, v.id AS version_id, v.number, NULL::date AS next_review_date, "
+            "'monitoring' AS due, json_build_object('id', k.id, 'name', k.name) AS key "
+            "FROM versions v JOIN systems s ON s.id = v.system_id JOIN monitoring_keys k ON k.id = v.opened_by_key "
+            "WHERE v.state IN ('draft', 'in_review') ORDER BY s.id",
+        )
+        dated = db.many(
+            cursor,
+            "SELECT s.id AS system_id, s.name, v.id AS version_id, v.number, v.next_review_date, "
+            "'review_date' AS due, NULL::json AS key "
             "FROM versions v JOIN systems s ON s.id = v.system_id "
             "WHERE v.state = 'approved' AND v.next_review_date <= %s ORDER BY v.next_review_date, s.id",
             db.now().date(),
         )
-
-
-def require_system(cursor, system_id):
-    if not db.one(cursor, "SELECT 1 FROM systems WHERE id = %s", system_id):
-        raise not_found("system")
+        return opened + dated
 
 
 @app.get("/systems/{system_id}/events", responses=refusals(404, 422))

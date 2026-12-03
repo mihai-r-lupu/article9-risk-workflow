@@ -123,11 +123,15 @@ def test_fastapis_detail_shape_is_nowhere_in_the_docs():
 
 
 def test_every_operation_but_the_two_open_ones_shows_the_bearer_scheme():
-    """Red if /docs shows no scheme, or shows one for sign-in or setup."""
-    assert SPEC["components"]["securitySchemes"] == {"HTTPBearer": {"type": "http", "scheme": "bearer"}}
+    """Red if /docs shows no scheme, shows one for sign-in or setup, or shows anything but the
+    monitoring key on the two sending routes."""
+    assert SPEC["components"]["securitySchemes"] == {"HTTPBearer": {"type": "http", "scheme": "bearer"},
+                                                     "MonitoringKey": {"type": "http", "scheme": "bearer"}}
     shown = {operation: body.get("security", []) for operation, body in operations().items()}
+    sending = {("POST", "/monitoring/results"), ("POST", "/monitoring/incidents")}
 
     assert shown == {
-        operation: [] if operation in {("POST", "/sign-in"), ("POST", "/accounts/setup")} else [{"HTTPBearer": []}]
+        operation: [] if operation in {("POST", "/sign-in"), ("POST", "/accounts/setup")}
+        else [{"MonitoringKey": []}] if operation in sending else [{"HTTPBearer": []}]
         for operation in shown
     }

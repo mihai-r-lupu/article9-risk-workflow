@@ -93,7 +93,8 @@ def signed_off_verifies(response):
 # --- No answer carries a secret, except the one that hands it out -------------------------
 
 def keeps_secrets(response):
-    """A scan of the whole run: no password, no hash, and a token or code only where it is issued."""
+    """A scan of the whole run: no password, no hash, and a token, code or monitoring key only
+    where it is issued."""
     response.read()
     request, text = response.request, response.text
     try:
@@ -107,7 +108,7 @@ def keeps_secrets(response):
     if request.method == "POST" and response.is_success and response.content:
         body = response.json()
         if isinstance(body, dict):  # the role routes answer a list
-            handed_out = body.get("token") or body.get("setup_code")
+            handed_out = body.get("token") or body.get("setup_code") or body.get("key")
     where = f"{request.method} {request.url.path} answered {response.status_code}"
     assert "$argon2" not in text, f"{where} with a password hash"
     assert not any(password in text for password in SECRETS["passwords"]), f"{where} with a password"
@@ -263,7 +264,8 @@ def tomorrow() -> str:
 # test_roles fails for a route in none of these lists, or in two.
 ROUTES = {
     "admin": {("POST", "/systems"), ("POST", "/systems/{system_id}/roles"),
-              ("POST", "/systems/{system_id}/roles/{account_id}/remove")},
+              ("POST", "/systems/{system_id}/roles/{account_id}/remove"),
+              ("POST", "/systems/{system_id}/monitoring-keys"), ("POST", "/monitoring-keys/{key_id}/revoke")},
     "writer": {
         ("POST", "/systems/{system_id}/versions"), ("PATCH", "/versions/{version_id}"),
         ("POST", "/versions/{version_id}/submit"), ("POST", "/versions/{version_id}/risks"),
@@ -276,7 +278,8 @@ ROUTES = {
     "approver": {("POST", "/versions/{version_id}/request-changes"), ("POST", "/versions/{version_id}/approve")},
     "read": {("GET", "/systems"), ("GET", "/versions/{version_id}"), ("GET", "/reviews/due"),
              ("GET", "/systems/{system_id}/events"), ("GET", "/systems/{system_id}/history/verify"),
-             ("GET", "/systems/{system_id}/roles")},
+             ("GET", "/systems/{system_id}/roles"), ("GET", "/systems/{system_id}/monitoring-keys")},
+    "monitoring key": {("POST", "/monitoring/results"), ("POST", "/monitoring/incidents")},
     "sign-in": {("POST", "/sign-in"), ("POST", "/accounts/setup"), ("POST", "/sign-out"), ("GET", "/me"),
                 ("POST", "/me/password"), ("GET", "/accounts"), ("POST", "/accounts"),
                 ("POST", "/accounts/{account_id}/setup-code"), ("POST", "/accounts/{account_id}/disable"),
@@ -514,6 +517,36 @@ def verify(system):
     return call("GET", f"/systems/{system}/history/verify", "alice")
 
 
+# --- Monitoring keys, and what a tool sends with one ----------------------------------------
+
+SENT_IDS = count(1)
+INCIDENT = "Complaints from rejected applicants doubled this week."
+
+
+def new_key(system, name="bias monitor", days=30, admin="admin"):
+    """As an admin: a monitoring key for the system. The answer holds the key, shown once."""
+    return call("POST", f"/systems/{system}/monitoring-keys", admin, {"name": name, "days": days})
+
+
+def keyed(key):
+    return bearer(key["key"])
+
+
+def result_body(test, value=0.9, measured_at=None, result_id=None):
+    """A result with an id of its own, measured now, that passes the helpers' pass mark."""
+    return {"test": test, "value": value, "measured_at": measured_at or now(),
+            "result_id": result_id or f"result {next(SENT_IDS)}"}
+
+
+def send_result(key, test, **fields):
+    return send("POST", "/monitoring/results", None, result_body(test, **fields), keyed(key))
+
+
+def send_incident(key, summary=INCIDENT, incident_id=None):
+    body = {"summary": summary, "incident_id": incident_id or f"incident {next(SENT_IDS)}"}
+    return send("POST", "/monitoring/incidents", None, body, keyed(key))
+
+
 def events(system):
     return call("GET", f"/systems/{system}/events", "alice")
 
@@ -527,17 +560,18 @@ def sql(database, statement, *params):
 
 
 Who = namedtuple("Who", "id name")  # what the history takes from an account
+KeyWho = namedtuple("KeyWho", "key_id name")  # and from a monitoring key
 
 
-def forge(database, version_id, action, data, system_id=None, actor="mallory", give=True):
+def forge(database, version_id, action, data, system_id=None, actor="mallory", give=True, key=None):
     """Append an event the way the service would chain it, with the event triggers left on.
 
     A role event names no version: pass `version_id=None` and the `system_id`. The actor of a
     forged approval is first given the approver role through the service, where the service
-    allows it, unless `give` is False.
+    allows it, unless `give` is False. With `key`, that monitoring key acts, and holds no role.
     """
-    who = Who(account_id(actor), actor)
-    if action == "version_approved" and give:
+    who = KeyWho(key["id"], key["name"]) if key else Who(account_id(actor), actor)
+    if action == "version_approved" and give and not key:
         give_role(system_id or system_of(version_id), actor, "approver")
     with psycopg.connect(database, row_factory=dict_row) as connection:
         cursor = connection.cursor()
