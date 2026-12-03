@@ -199,53 +199,67 @@ ALTER TABLE events ALTER COLUMN version_id DROP NOT NULL;
 -- A key a monitoring tool sends results and incidents with, for one system. Never deleted.
 CREATE TABLE monitoring_keys (
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    system_id  bigint NOT NULL REFERENCES systems,
+    company_id bigint NOT NULL,
+    system_id  bigint NOT NULL,
     name       text NOT NULL CHECK (name <> ''),
     digest     text NOT NULL UNIQUE,  -- SHA-256 of the key, which is not stored
-    created_by bigint NOT NULL REFERENCES accounts,
+    created_by bigint NOT NULL,
     created_at timestamptz NOT NULL,
     expires_at timestamptz NOT NULL,
-    revoked_by bigint REFERENCES accounts,
-    revoked_at timestamptz
+    revoked_by bigint,
+    revoked_at timestamptz,
+    UNIQUE (id, company_id),
+    FOREIGN KEY (system_id, company_id) REFERENCES systems (id, company_id),
+    FOREIGN KEY (created_by, company_id) REFERENCES accounts (id, company_id),
+    FOREIGN KEY (revoked_by, company_id) REFERENCES accounts (id, company_id)
 );
 
 -- Who acted is an account or a monitoring key: exactly one. A key's name at that moment is kept
 -- on the row (for an event, in actor_name), so nothing that reads the history reads the keys.
 ALTER TABLE events ALTER COLUMN actor DROP NOT NULL,
-    ADD COLUMN actor_key bigint REFERENCES monitoring_keys,
+    ADD COLUMN actor_key bigint,
+    ADD FOREIGN KEY (actor_key, company_id) REFERENCES monitoring_keys (id, company_id),
     ADD CONSTRAINT events_one_actor CHECK ((actor IS NULL) <> (actor_key IS NULL));
 ALTER TABLE runs ALTER COLUMN recorded_by DROP NOT NULL,
-    ADD COLUMN sent_by bigint REFERENCES monitoring_keys,
+    ADD COLUMN sent_by bigint,
+    ADD FOREIGN KEY (sent_by, company_id) REFERENCES monitoring_keys (id, company_id),
     ADD COLUMN sent_by_name text,
     ADD CONSTRAINT runs_one_recorder CHECK ((recorded_by IS NULL) <> (sent_by IS NULL)),
     ADD CONSTRAINT runs_sender_named CHECK ((sent_by IS NULL) = (sent_by_name IS NULL));
 ALTER TABLE versions ALTER COLUMN opened_by DROP NOT NULL,
-    ADD COLUMN opened_by_key bigint REFERENCES monitoring_keys,
+    ADD COLUMN opened_by_key bigint,
+    ADD FOREIGN KEY (opened_by_key, company_id) REFERENCES monitoring_keys (id, company_id),
     ADD CONSTRAINT versions_one_opener CHECK ((opened_by IS NULL) <> (opened_by_key IS NULL));
 
 -- Part of its version's content; not copied to later versions.
 CREATE TABLE incidents (
     id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    version_id   bigint NOT NULL REFERENCES versions,
+    company_id   bigint NOT NULL,
+    version_id   bigint NOT NULL,
     incident_id  text NOT NULL CHECK (incident_id <> ''),  -- the tool's own id
     summary      text NOT NULL CHECK (summary <> ''),
-    sent_by      bigint NOT NULL REFERENCES monitoring_keys,
+    sent_by      bigint NOT NULL,
     sent_by_name text NOT NULL,
-    received_at  timestamptz NOT NULL CHECK (isfinite(received_at))
+    received_at  timestamptz NOT NULL CHECK (isfinite(received_at)),
+    FOREIGN KEY (version_id, company_id) REFERENCES versions (id, company_id),
+    FOREIGN KEY (sent_by, company_id) REFERENCES monitoring_keys (id, company_id)
 );
 
 -- Every result and incident a system took, by the tool's own id: what decides "the same
 -- contents", the version it went to, and the first answer, given again to the same contents.
 CREATE TABLE monitoring_sends (
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    system_id  bigint NOT NULL REFERENCES systems,
+    company_id bigint NOT NULL,
+    system_id  bigint NOT NULL,
     kind       text NOT NULL CHECK (kind IN ('result', 'incident')),
     sent_id    text NOT NULL CHECK (sent_id <> ''),  -- result_id or incident_id, at most 200 characters
     contents   json NOT NULL,
-    version_id bigint NOT NULL REFERENCES versions,
+    version_id bigint NOT NULL,
     status     integer NOT NULL,
     answer     json NOT NULL,
-    UNIQUE (system_id, kind, sent_id)
+    UNIQUE (system_id, kind, sent_id),
+    FOREIGN KEY (system_id, company_id) REFERENCES systems (id, company_id),
+    FOREIGN KEY (version_id, company_id) REFERENCES versions (id, company_id)
 );
 
 -- Piece 4, the signed receipt: every key that has signed a receipt the service gave out.
@@ -298,11 +312,19 @@ ALTER TABLE runs ENABLE ROW LEVEL SECURITY;
 CREATE POLICY one_company ON runs USING (company_id = nullif(current_setting('app.company', true), '')::bigint);
 ALTER TABLE events ENABLE ROW LEVEL SECURITY;
 CREATE POLICY one_company ON events USING (company_id = nullif(current_setting('app.company', true), '')::bigint);
+ALTER TABLE monitoring_keys ENABLE ROW LEVEL SECURITY;
+CREATE POLICY one_company ON monitoring_keys USING (company_id = nullif(current_setting('app.company', true), '')::bigint);
+ALTER TABLE incidents ENABLE ROW LEVEL SECURITY;
+CREATE POLICY one_company ON incidents USING (company_id = nullif(current_setting('app.company', true), '')::bigint);
+ALTER TABLE monitoring_sends ENABLE ROW LEVEL SECURITY;
+CREATE POLICY one_company ON monitoring_sends USING (company_id = nullif(current_setting('app.company', true), '')::bigint);
 
--- What the service may do: never delete or truncate, and only add to the history. It reaches the
--- failed sign-ins through the functions below alone.
-GRANT SELECT, INSERT, UPDATE ON accounts, tokens, systems, versions, risks, measures, tests, runs TO art9_service;
-GRANT SELECT, INSERT ON events TO art9_service;
+-- What the service may do: never delete or truncate, and only add to the history and to the list
+-- of keys that signed receipts. That list holds no company's data, so it has no rule: every
+-- company reads it whole. It reaches the failed sign-ins through the functions below alone.
+GRANT SELECT, INSERT, UPDATE ON accounts, tokens, systems, versions, risks, measures, tests, runs,
+    monitoring_keys, incidents, monitoring_sends TO art9_service;
+GRANT SELECT, INSERT ON events, receipt_keys TO art9_service;
 GRANT SELECT, UPDATE ON companies TO art9_service;
 
 -- Before a request has a company, these functions are the only way in. Each does one lookup or
@@ -355,6 +377,14 @@ RETURNS boolean LANGUAGE sql SECURITY DEFINER AS $$
     SELECT count(*) > 0 FROM used
 $$;
 
+-- The monitoring key behind a live key sent, and the company it sends for.
+CREATE FUNCTION monitoring_key(sent text, moment timestamptz)
+RETURNS TABLE (key_id bigint, system_id bigint, name text, company_id bigint)
+LANGUAGE sql SECURITY DEFINER AS $$
+    SELECT k.id, k.system_id, k.name, k.company_id FROM monitoring_keys k
+    WHERE k.digest = sent AND k.revoked_at IS NULL AND k.expires_at > moment
+$$;
+
 -- Takes the address's turn, held until the transaction ends, so that tries made at the same
 -- moment are checked and counted one at a time. Then reads the address's failures.
 CREATE FUNCTION failures_of(turn bigint, wanted_address text, since timestamptz)
@@ -377,11 +407,12 @@ DECLARE
         'token_account(text, timestamptz, timestamptz, timestamptz)', 'end_token(text, timestamptz)',
         'sign_in_account(text)', 'setup_possible(text, text, timestamptz)',
         'redeem_setup(text, text, timestamptz, text)', 'failures_of(bigint, text, timestamptz)',
-        'record_failure(text, text, timestamptz)'];
+        'record_failure(text, text, timestamptz)', 'monitoring_key(text, timestamptz)'];
     routine regprocedure;
 BEGIN
     FOREACH routine IN ARRAY lookups
-        || ARRAY['refuse_history_change()', 'redeemable(accounts, text, text, timestamptz)']::regprocedure[]
+        || ARRAY['refuse_history_change()', 'refuse_receipt_key_change()',
+                 'redeemable(accounts, text, text, timestamptz)']::regprocedure[]
     LOOP
         EXECUTE format('REVOKE EXECUTE ON FUNCTION %s FROM PUBLIC', routine);
     END LOOP;

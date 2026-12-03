@@ -14,7 +14,7 @@ from psycopg.types.json import Json
 
 from . import accounts, content, db, history, models, shared
 from .models import Refused, not_found, refusals
-from .sign_in import Admin
+from .sign_in import Actor, Admin
 
 router = APIRouter()
 scheme = HTTPBearer(scheme_name="MonitoringKey", auto_error=False)
@@ -39,18 +39,14 @@ class Key:
     key_id: int
     system_id: int
     name: str
+    company_id: int
 
 
 def sending_key(sent: Annotated[HTTPAuthorizationCredentials | None, Depends(scheme)]) -> Key:
     """The one place a key is read, on the two sending routes: a live key, or 401 first."""
     if sent:
         with db.transaction() as cursor:
-            key = db.one(
-                cursor,
-                "SELECT id AS key_id, system_id, name FROM monitoring_keys "
-                "WHERE digest = %s AND revoked_at IS NULL AND expires_at > %s",
-                accounts.digest(sent.credentials), db.now(),
-            )
+            key = db.one(cursor, "SELECT * FROM monitoring_key(%s, %s)", accounts.digest(sent.credentials), db.now())
         if key:
             return Key(**key)
     raise Refused(401, "invalid_key", "Send a live monitoring key.", headers={"WWW-Authenticate": "Bearer"})
@@ -68,17 +64,18 @@ def shown(key) -> dict:
 
 @router.post("/systems/{system_id}/monitoring-keys", status_code=201, responses=refusals(400, 403, 404, 422))
 def create_key(system_id: int, body: models.NewKey, admin: Admin):
-    with db.transaction() as cursor:
+    with db.transaction(admin.company_id) as cursor:
         shared.require_system(cursor, system_id)
         key, now = accounts.new_token(), db.now()
-        row = db.insert(cursor, "monitoring_keys", system_id=system_id, name=body.name, digest=accounts.digest(key),
-                        created_by=admin.id, created_at=now, expires_at=now + timedelta(days=body.days))
+        row = db.insert(cursor, "monitoring_keys", company_id=admin.company_id, system_id=system_id, name=body.name,
+                        digest=accounts.digest(key), created_by=admin.id, created_at=now,
+                        expires_at=now + timedelta(days=body.days))
         return {**shown(row), "key": key}
 
 
 @router.get("/systems/{system_id}/monitoring-keys", responses=refusals(404, 422))
-def list_keys(system_id: int):
-    with db.transaction(snapshot=True) as cursor:
+def list_keys(system_id: int, actor: Actor):
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         shared.require_system(cursor, system_id)
         found = db.many(cursor, "SELECT * FROM monitoring_keys WHERE system_id = %s ORDER BY id", system_id)
         return [shown(key) for key in found]
@@ -86,7 +83,7 @@ def list_keys(system_id: int):
 
 @router.post("/monitoring-keys/{key_id}/revoke", responses=refusals(403, 404, 409, 422))
 def revoke_key(key_id: int, admin: Admin):
-    with db.transaction() as cursor:
+    with db.transaction(admin.company_id) as cursor:
         key = db.one(cursor, "SELECT * FROM monitoring_keys WHERE id = %s FOR UPDATE", key_id)
         if not key:
             raise not_found("key")
@@ -135,7 +132,7 @@ def send(key, kind, sent_id, contents, take):
     """Under the system lock: an id sent before is answered as the first time, or refused if its
     contents differ, keeping the attempt. Otherwise `take` decides, and its answer is kept with
     the id; a refusal `take` raises changes nothing and leaves the id unused."""
-    with db.transaction() as cursor:
+    with db.transaction(key.company_id) as cursor:
         shared.lock_system(cursor, key.system_id)
         first = db.one(cursor, "SELECT * FROM monitoring_sends WHERE system_id = %s AND kind = %s AND sent_id = %s",
                        key.system_id, kind, sent_id)
@@ -143,12 +140,12 @@ def send(key, kind, sent_id, contents, take):
             return JSONResponse(first["answer"], first["status"])
         if first:
             attempt = {"kind": kind, f"{kind}_id": sent_id, **contents}
-            history.record(cursor, {"id": first["version_id"], "system_id": key.system_id}, key,
-                           "resend_refused", attempt)
+            version = {"id": first["version_id"], "system_id": key.system_id, "company_id": key.company_id}
+            history.record(cursor, version, key, "resend_refused", attempt)
             return JSONResponse({"code": "id_reused", "message": ID_REUSED}, 409)
         status, answer, version_id = take(cursor, db.now())
-        db.insert(cursor, "monitoring_sends", system_id=key.system_id, kind=kind, sent_id=sent_id,
-                  contents=Json(contents), version_id=version_id, status=status, answer=Json(answer))
+        db.insert(cursor, "monitoring_sends", company_id=key.company_id, system_id=key.system_id, kind=kind,
+                  sent_id=sent_id, contents=Json(contents), version_id=version_id, status=status, answer=Json(answer))
         return JSONResponse(answer, status)
 
 
@@ -190,8 +187,9 @@ def send_result(body: models.Result, key: Sender):
 def send_incident(body: models.Incident, key: Sender):
     def take(cursor, received):
         version, outcome = into_draft(cursor, key, standing(cursor, key.system_id)[0], "incident", "incident")
-        row = db.insert(cursor, "incidents", version_id=version["id"], incident_id=body.incident_id,
-                        summary=body.summary, sent_by=key.key_id, sent_by_name=key.name, received_at=received)
+        row = db.insert(cursor, "incidents", company_id=version["company_id"], version_id=version["id"],
+                        incident_id=body.incident_id, summary=body.summary, sent_by=key.key_id,
+                        sent_by_name=key.name, received_at=received)
         incident = content.plain(content.incident(row))
         history.record(cursor, version, key, "incident_reported", incident)
         return 201, {**incident, "outcome": outcome, "version": on(version)}, version["id"]

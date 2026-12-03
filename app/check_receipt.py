@@ -115,8 +115,9 @@ def check(asked) -> list[str]:
     for event in events:
         if event["system_id"] != system:  # the system is in each entry's hash
             raise Failed(f"The receipt is for system {system}; the history is of system {event['system_id']}.")
-    if exported["company_id"] != company:
-        raise Failed(f"The receipt is for company {company}; the history is of company {exported['company_id']}.")
+    for event in events:  # and so is the company; the export's own field is covered by no hash
+        if event["company_id"] != company:
+            raise Failed(f"The receipt is for company {company}; the history is of company {event['company_id']}.")
 
     if len(events) < entries:
         raise Failed(f"The receipt counts {counted(entries)}; the history has only {len(events)}.")

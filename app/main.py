@@ -469,8 +469,8 @@ SYSTEM_ONLY = None  # the version of a role event: it belongs to the system, not
 
 
 @app.get("/systems/{system_id}/roles", responses=refusals(404, 422))
-def list_roles(system_id: int):
-    with db.transaction(snapshot=True) as cursor:
+def list_roles(system_id: int, actor: Actor):
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         require_system(cursor, system_id)
         return roles.listed(cursor, system_id)
 
@@ -478,7 +478,7 @@ def list_roles(system_id: int):
 @app.post("/systems/{system_id}/roles", responses=refusals(400, 403, 404, 409, 422))
 def give_role(system_id: int, body: models.NewRole, admin: Admin):
     """Give a role, or change the one held. Taken under the system lock, like every write."""
-    with db.transaction() as cursor:
+    with db.transaction(admin.company_id) as cursor:
         lock_system(cursor, system_id)
         account = sign_in.company_account(cursor, admin, body.account_id)
         standing = roles.of_system(cursor, system_id)
@@ -491,18 +491,20 @@ def give_role(system_id: int, body: models.NewRole, admin: Admin):
             if rule:
                 raise roles.refused(rule)
             given = {"account": account["id"], "name": account["name"], "role": body.role, "previous_role": before}
-            history.record(cursor, {"system_id": system_id, "id": SYSTEM_ONLY}, admin, roles.GIVEN, given)
+            history.record(cursor, {"company_id": admin.company_id, "system_id": system_id, "id": SYSTEM_ONLY},
+                           admin, roles.GIVEN, given)
         return roles.listed(cursor, system_id)
 
 
 @app.post("/systems/{system_id}/roles/{account_id}/remove", responses=refusals(403, 404, 422))
 def remove_role(system_id: int, account_id: int, admin: Admin):
-    with db.transaction() as cursor:
+    with db.transaction(admin.company_id) as cursor:
         lock_system(cursor, system_id)
         account = sign_in.company_account(cursor, admin, account_id)
         if held := roles.of_system(cursor, system_id).held.get(account_id):
             removed = {"account": account_id, "name": account["name"], "role": held}
-            history.record(cursor, {"system_id": system_id, "id": SYSTEM_ONLY}, admin, roles.REMOVED, removed)
+            history.record(cursor, {"company_id": admin.company_id, "system_id": system_id, "id": SYSTEM_ONLY},
+                           admin, roles.REMOVED, removed)
         return roles.listed(cursor, system_id)
 
 
@@ -511,17 +513,17 @@ def remove_role(system_id: int, account_id: int, admin: Admin):
 @app.get("/systems/{system_id}/receipt", responses=refusals(404, 422))
 def get_receipt(system_id: int, actor: Actor):
     """A signed receipt of the history as it is in one snapshot. Asking writes no event."""
-    with db.transaction(snapshot=True) as cursor:
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         require_system(cursor, system_id)
         head = history.head(cursor, system_id)
-    with db.transaction() as cursor:  # the key is listed outside the snapshot
+    with db.transaction(actor.company_id) as cursor:  # the key is listed outside the snapshot
         return {"receipt": receipt.sign(cursor, actor.company_id, system_id, head)}
 
 
 @app.get("/systems/{system_id}/export", responses=refusals(404, 422))
 def export(system_id: int, actor: Actor):
     """What the history check reads, as stored, for the receipt checker."""
-    with db.transaction(snapshot=True) as cursor:
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         require_system(cursor, system_id)
         events, versions = history.load(cursor, system_id)
         return AsStored({"system_id": system_id, "company_id": actor.company_id, "events": events,
@@ -529,6 +531,6 @@ def export(system_id: int, actor: Actor):
 
 
 @app.get("/receipt-keys")
-def receipt_keys():
-    with db.transaction(snapshot=True) as cursor:
+def receipt_keys(actor: Actor):
+    with db.transaction(actor.company_id, snapshot=True) as cursor:
         return content.plain(receipt.keys(cursor))
