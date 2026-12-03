@@ -128,7 +128,7 @@ Article 9 does not require any of this; a service that several people use does.
   only as an Argon2id hash.
 - An admin creates an account and gets a setup code for it, valid for 7 days and usable once. The
   person uses it to choose their own password. An admin can issue a new code to an account that
-  has not chosen a password yet.
+  has not chosen a password yet and is not disabled.
 - A password has at least 8 characters, any characters, and is kept exactly as typed. Passwords
   on a list of at least 3,000 common ones are refused.
 - Signing in returns a token. It ends an hour after its last use, ten hours after sign-in, at
