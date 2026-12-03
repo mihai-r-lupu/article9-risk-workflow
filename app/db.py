@@ -1,4 +1,4 @@
-"""Database access: one connection and one transaction per request."""
+"""Database access: a new connection for each transaction; a request may use more than one."""
 
 import os
 from contextlib import contextmanager

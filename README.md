@@ -20,7 +20,7 @@ not amend Article 9. It moved the high-risk obligations to 2 December 2027 (Anne
 - A draft can be submitted only when its list of gaps is empty.
 - Someone who did not work on the version approves it, quoting the fingerprint of what they read.
 - A later review opens a new version, copied from the approved one. Test runs are not copied.
-- Every change is written to a hash-chained history that can be checked.
+- Every change to a system's records is written to a hash-chained history that can be checked.
 - A monitoring tool sends test results and incidents with a key of its own. A failing result or an incident opens a new version, or goes into the one being worked on.
 - Every approval answer carries a signed receipt of the system's history. Kept outside the service, it lets a checker show later that the history was not rewritten up to that point.
 
@@ -422,6 +422,7 @@ Our design choice, not required by Article 9.
 - There is no second sign-in factor.
 - Customers share one database. A separate database per customer, for those who need it, is not built. The database's owner and superusers are not bound by the rules.
 - Record numbers are shared by all companies, so a company could estimate others' volume from the gaps between its own numbers.
+- The list of signing keys is the same for every company, so it shows when the service first signed a receipt for any of them.
 - An email can belong to only one account in the whole service. An admin who tries to create an account with an email another company uses learns that it is taken.
 - The history check detects an edited or removed event. On its own it may not detect the newest events being removed, or someone with database administrator rights rewriting the history from any point onward with new hashes. With a receipt, the checker detects such a removal or rewrite of anything up to the receipt's last entry; after it, it does not. Neither detects someone who can write to the database adding false events that follow the rules after the receipt's last entry, or changing a version's content, including who it says last wrote each text and record, before it is approved.
 - The service signs the history it holds when asked, even one already rewritten. A receipt shows what the service held at that moment.
