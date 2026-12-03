@@ -73,17 +73,20 @@ of them the writer role and the other the approver role with `POST /systems/{id}
 writer fills in the draft and submits it, and the approver signs it off. Interactive
 documentation: <http://127.0.0.1:8000/docs>.
 
-To check the CV ranking system's history offline, save its receipt and its exported history, then run
-the checker with the public key the key command printed.
+To check the CV ranking system's history offline, sign in again (a token ends an hour after its last
+use), save its receipt and its exported history, then run the checker with the public key the key
+command printed.
 
 ```sh
 KEY=PASTE_THE_PUBLIC_KEY_HERE
+TOKEN=$(curl -s http://127.0.0.1:8000/sign-in -H 'Content-Type: application/json' \
+  -d '{"email": "alice@example.com", "password": "a long passphrase of your own"}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["token"])')
 SYSTEM=$(curl -s http://127.0.0.1:8000/systems -H "Authorization: Bearer $TOKEN" \
   | python3 -c 'import json, sys; print(next(s["id"] for s in json.load(sys.stdin) if s["name"] == "CV ranking"))')
-curl -s http://127.0.0.1:8000/systems/$SYSTEM/receipt -H "Authorization: Bearer $TOKEN" \
-  | python3 -c 'import json, sys; sys.stdout.write(json.load(sys.stdin)["receipt"])' > receipt.txt
+curl -s http://127.0.0.1:8000/systems/$SYSTEM/receipt -H "Authorization: Bearer $TOKEN" > receipt.json
 curl -s http://127.0.0.1:8000/systems/$SYSTEM/export -H "Authorization: Bearer $TOKEN" > history.json
-python -m app.check_receipt --key "$KEY" --receipt receipt.txt --history history.json
+python -m app.check_receipt --key "$KEY" --receipt receipt.json --history history.json
 ```
 
 ## Tests
@@ -362,6 +365,8 @@ Our design choice, not required by Article 9.
 - Every approval answer carries a receipt that includes the approval. A receipt can also be asked for at any time. Asking for one adds nothing to the history.
 - The service signs with a key kept in a file, never in the database. It lists every key that has signed a receipt, so a receipt stays checkable after the key changes. To change the key, make a new one with the key command, point `RECEIPT_KEY_FILE` at it and restart.
 - Keep each receipt, and the public key, outside the service. Save the key when you start using the service, not when you check.
+- When the service's key changes, save the new public key then. `GET /receipt-keys` lists it.
+- To keep an approval's receipt, save the approval's whole answer: the checker reads the receipt inside it. A receipt saved as text works too, with Windows or Unix line ends.
 - To check, export the history and run the checker on your own computer with this repository's code. It needs no database and no network. It checks the signature with the key you saved, and that the receipt names that key's service and the history's system and company. The history must have at least as many entries as the receipt counts, with the same hash at that entry. Then it runs the service's own history check on the export: every entry recomputed from the first, each version's states replayed, and each signed-off version held to the sign-off rules.
 
 ## Limits

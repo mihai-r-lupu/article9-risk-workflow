@@ -30,6 +30,14 @@ OWNING_VERSION = {
 }
 
 
+class AsStored(JSONResponse):
+    """Rendered without FastAPI's encoder, which drops every key starting with "_sa", and in ASCII,
+    so a tool that re-reads the text in another code page cannot change a value."""
+
+    def render(self, content) -> bytes:
+        return json.dumps(content, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode()
+
+
 @asynccontextmanager
 async def lifespan(app):
     receipt.start()  # the signing key, read once
@@ -512,7 +520,8 @@ def export(system_id: int, actor: Actor):
     with db.transaction(snapshot=True) as cursor:
         require_system(cursor, system_id)
         events, versions = history.load(cursor, system_id)
-        return {"system_id": system_id, "company_id": actor.company_id, "events": events, "versions": versions}
+        return AsStored({"system_id": system_id, "company_id": actor.company_id, "events": events,
+                         "versions": versions})
 
 
 @app.get("/receipt-keys")

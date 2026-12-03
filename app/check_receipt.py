@@ -6,6 +6,7 @@ It stops at the first check that fails, prints its line and exits 1.
 """
 
 import argparse
+import codecs
 import json
 import re
 import sys
@@ -23,20 +24,45 @@ class Failed(Exception):
     pass
 
 
+def decoded(data: bytes) -> str:
+    """UTF-8, with or without a byte-order mark, or UTF-16 with one."""
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16")
+    return data.decode("utf-8-sig")
+
+
+def saved_note(text: str) -> str:
+    """The note the service signed, from the usual ways of saving it: the whole answer it came in, or
+    its text as a JSON string; Windows line ends; no final line end, or several. A genuine note has no
+    carriage return and nothing after its last signature line, so its text comes back unchanged."""
+    try:
+        answer = json.loads(text)
+    except ValueError:
+        pass  # not JSON: a receipt's second line never is
+    else:
+        if isinstance(answer, dict) and isinstance(answer.get("receipt"), str):
+            text = answer["receipt"]
+        elif isinstance(answer, str):
+            text = answer
+        else:
+            raise ValueError("JSON that holds no receipt")
+    return text.replace("\r\n", "\n").rstrip("\n") + "\n"
+
+
 def read_receipt(path):
     try:
-        with open(path, encoding="utf-8", newline="") as file:
-            text, signatures = signed_note.opened(file.read())
+        with open(path, "rb") as file:
+            text, signatures = signed_note.opened(saved_note(decoded(file.read())))
         return TEXT.fullmatch(text).groupdict(), text, signatures
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, RecursionError):
         raise Failed(f"{path} cannot be read as a receipt.") from None
 
 
 def read_history(path):
     """The export, and what the shared history check says of it. Data no export holds cannot be read."""
     try:
-        with open(path, encoding="utf-8") as file:
-            exported = json.load(file)
+        with open(path, "rb") as file:
+            exported = json.loads(decoded(file.read()))
         events, versions = exported["events"], exported["versions"]
         if (type(exported["system_id"]) is not int or type(exported["company_id"]) is not int
                 or type(events) is not list or type(versions) is not list
@@ -56,9 +82,14 @@ def given_keys(texts):
         try:
             key = signed_note.verifier(text.strip())
         except ValueError:
-            raise Failed(f"Key {number} is not a public key made by the key command.") from None
+            raise Failed(f"Key {number} is not a public key made by the key command. "
+                         "Give the key itself, as the key command printed it, not the name of a file.") from None
         keys[key.name, key.id] = key
     return keys
+
+
+def counted(number: int) -> str:
+    return "1 entry" if number == 1 else f"{number} entries"
 
 
 def check(asked) -> list[str]:
@@ -72,8 +103,10 @@ def check(asked) -> list[str]:
             if not signed_note.verifies(keys[name, key_id], text, signature):
                 raise Failed(f"The receipt's signature by {name} does not verify.")
             verified.append(name)
-    if not verified:
-        raise Failed("The receipt is not signed by any key you gave.")
+    if not verified:  # named as the note claims them: the start of the public key the key command printed
+        claimed = ", ".join(f"{name}+{key_id.hex()}" for name, key_id, _ in signatures)
+        raise Failed(f"The receipt says it was signed by {claimed}, not by any key you gave. "
+                     "If the service changed its key, give the new public key you saved then.")
     if said["service"] not in verified:
         raise Failed(f"The receipt names service {said['service']}, but it is signed by the key of {verified[0]}.")
 
@@ -86,17 +119,17 @@ def check(asked) -> list[str]:
         raise Failed(f"The receipt is for company {company}; the history is of company {exported['company_id']}.")
 
     if len(events) < entries:
-        raise Failed(f"The receipt counts {entries} entries; the history has only {len(events)}.")
+        raise Failed(f"The receipt counts {counted(entries)}; the history has only {len(events)}.")
     if events[entries - 1]["hash"] != said["last"]:
         raise Failed(f"Entry {entries} of the history differs from the receipt: the history up to it was changed.")
 
     if not found["ok"]:
         raise Failed(found["problem"])
     lines = [f"The history matches the receipt signed by {said['service']} at {said['time']}: "
-             f"system {system}, company {company}, {entries} entries."]
-    if len(events) > entries:
-        lines.append(f"{len(events) - entries} entries came after this receipt. "
-                     "Only a later receipt can show they were not rewritten.")
+             f"system {system}, company {company}, {counted(entries)}."]
+    if after := len(events) - entries:
+        lines.append(f"{counted(after)} came after this receipt. "
+                     f"Only a later receipt can show {'it was' if after == 1 else 'they were'} not rewritten.")
     return [*lines, "The history check found no problem."]
 
 
@@ -105,7 +138,7 @@ def main(argv=None) -> int:
         prog="python -m app.check_receipt",
         description="Check a receipt against an exported history. Reads no database and no network.")
     parser.add_argument("--key", action="append", required=True, help="a public key the key command printed")
-    parser.add_argument("--receipt", required=True, help="the receipt, saved as text")
+    parser.add_argument("--receipt", required=True, help="the receipt, as text or the whole answer it came in")
     parser.add_argument("--history", required=True, help="the history, saved from GET /systems/{id}/export")
     try:
         lines = check(parser.parse_args(argv))

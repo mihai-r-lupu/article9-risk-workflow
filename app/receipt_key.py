@@ -4,6 +4,7 @@
 """
 
 import argparse
+import contextlib
 import os
 import sys
 
@@ -26,8 +27,17 @@ def main(argv=None) -> int:
     except FileExistsError:
         print(f"{asked.file} already exists. Nothing was written.")
         return 1
-    with os.fdopen(written, "w") as file:
-        file.write(signing + "\n")
+    except OSError:  # a folder that does not exist, that it may not write in, or a path under a file
+        print(f"{asked.file} cannot be written. Nothing was written.")
+        return 1
+    try:
+        with os.fdopen(written, "w") as file:
+            file.write(signing + "\n")
+    except OSError:  # created, but not finished: nothing is left behind
+        with contextlib.suppress(OSError):
+            os.unlink(asked.file)
+        print(f"{asked.file} cannot be written. Nothing was written.")
+        return 1
     print(f"Signing key written to {asked.file}. Keep it secret.")
     print("Public key, to save and give to whoever checks receipts:")
     print(public)

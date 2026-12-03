@@ -272,6 +272,18 @@ def test_the_key_command_refuses_a_name_a_key_cannot_carry(tmp_path, name):
     assert (*key_command("--name", name, "--file", str(path)), path.exists()) == (1, KEY_NAME + "\n", False)
 
 
+@pytest.mark.parametrize("where", ["a-folder-that-does-not-exist", "under-a-file"])
+def test_the_key_command_says_when_it_cannot_write_the_file(tmp_path, where):
+    """Correction check 8. Red if it catches only "already exists": the error escapes, as a traceback."""
+    (tmp_path / "a-file").write_text("kept")
+    path = tmp_path / {"a-folder-that-does-not-exist": "missing", "under-a-file": "a-file"}[where] / "service.key"
+
+    # Fails with the exit code, what it printed and whether a file was written. An escaping error
+    # fails the test with its traceback.
+    assert (*key_command("--name", "art9.example.com", "--file", str(path)), path.exists()) == (
+        1, f"{path} cannot be written. Nothing was written.\n", False)
+
+
 # --- Check 9: one history check, two sources ------------------------------------------------
 
 def test_the_service_and_the_checker_give_the_same_problem_from_the_one_check(database, tmp_path, monkeypatch):
