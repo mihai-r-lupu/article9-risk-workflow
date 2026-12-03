@@ -143,7 +143,8 @@ Article 9 does not require any of this; a service that several people use does.
 - Changing a password ends every sign-in of the account and returns a new token.
 - Accounts are disabled, never deleted, so every approval keeps its approver. Nobody can disable
   their own account, and disables run one at a time, so a company always keeps an admin.
-- The history records the account and its name at the time of every action. The approval rule
+- The history records the account, and its name at the time, of every change to a system's
+  records. Creating or disabling accounts and changing passwords are not in it. The approval rule
   compares accounts, not names: two people called Bob are two people.
 
 ### Gaps that block submission
