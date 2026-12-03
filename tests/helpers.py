@@ -1,13 +1,62 @@
 """What a risk team does, spelled as HTTP requests."""
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import count
 
 from fastapi.testclient import TestClient
 
 from app.main import app
 
 client = TestClient(app)
+SPEC = app.openapi()
+
+
+# --- Every response the suite receives is held against what /docs publishes ----------------
+
+def published(response):
+    """Red if a route answers with a status, or a refusal body, that /docs does not show."""
+    request = response.request
+    for path, operations in SPEC["paths"].items():
+        if re.fullmatch(re.sub(r"\{[^}]+\}", "[^/]+", path), request.url.path):
+            break
+    else:
+        return  # not a route of the service
+    operation = operations.get(request.method.lower())
+    if operation is None:
+        return
+    where = f"{request.method} {path} answered {response.status_code}"
+    shown = operation["responses"].get(str(response.status_code))
+    assert shown is not None, f"{where}, which /docs does not list: {sorted(operation['responses'])}"
+    if response.status_code >= 400:
+        response.read()
+        schema = resolve(shown["content"]["application/json"]["schema"])
+        assert {"code", "message"} <= set(schema.get("required", [])), f"{where}: /docs shows {schema}"
+        assert fits(response.json(), schema), f"{where} with {response.text}, /docs shows {schema}"
+
+
+def resolve(schema):
+    name = schema.get("$ref", "").rsplit("/", 1)[-1]
+    return SPEC["components"]["schemas"][name] if name else schema
+
+
+def fits(value, schema) -> bool:
+    """Whether a body has the published shape: its keys, and the kind of each value."""
+    schema = resolve(schema)
+    if "anyOf" in schema:
+        return any(fits(value, option) for option in schema["anyOf"])
+    kind = schema.get("type")
+    if kind == "object":
+        properties = schema["properties"]
+        return (isinstance(value, dict) and set(schema.get("required", [])) <= set(value) <= set(properties)
+                and all(fits(item, properties[name]) for name, item in value.items()))
+    if kind == "array":
+        return isinstance(value, list) and all(fits(item, schema["items"]) for item in value)
+    return isinstance(value, {"string": str, "integer": int, "null": type(None)}[kind])
+
+
+client.event_hooks = {"response": [published]}
 
 NOTES = {
     "misuse_note": "Recruiters may treat the ranking as a decision.",
@@ -29,6 +78,7 @@ RISK = {
 MEASURE = {"kind": "design", "description": "Remove proxy features", "status": "implemented",
            "requirements": [10]}
 TEST = {"metric": "selection rate ratio", "comparator": ">=", "threshold": 0.8}
+REPORTS = count(1)
 
 
 def now() -> str:
@@ -66,6 +116,28 @@ def refused(status, code, method, url, actor=None, body=None):
     return response.json()
 
 
+def run_body(run_at=None, value=0.9):
+    return {"value": value, "run_at": run_at or now(), "evidence": new_evidence()}
+
+
+# Every request that changes content, aimed at a complete draft.
+WRITES = {
+    "change-version": lambda d: ("PATCH", f"/versions/{d.version}", {"misuse_note": "changed"}),
+    "add-risk": lambda d: ("POST", f"/versions/{d.version}/risks", RISK),
+    "change-risk": lambda d: ("PATCH", f"/risks/{d.risk}", {"hazard": "changed"}),
+    "withdraw-risk": lambda d: ("POST", f"/risks/{d.risk}/withdraw", {"reason": "error"}),
+    "outside-scope": lambda d: ("POST", f"/risks/{d.risk}/outside-scope", {"reason": "9(3)"}),
+    "in-scope": lambda d: ("POST", f"/risks/{d.risk}/in-scope", None),
+    "add-measure": lambda d: ("POST", f"/risks/{d.risk}/measures", MEASURE),
+    "change-measure": lambda d: ("PATCH", f"/measures/{d.measure}", {"description": "changed"}),
+    "withdraw-measure": lambda d: ("POST", f"/measures/{d.measure}/withdraw", {"reason": "error"}),
+    "add-test": lambda d: ("POST", f"/risks/{d.risk}/tests", TEST),
+    "change-test": lambda d: ("PATCH", f"/tests/{d.test}", {"threshold": 0.1}),
+    "withdraw-test": lambda d: ("POST", f"/tests/{d.test}/withdraw", {"reason": "error"}),
+    "add-run": lambda d: ("POST", f"/tests/{d.test}/runs", run_body()),
+}
+
+
 # --- Steps of an assessment --------------------------------------------------------------
 
 def new_system(actor="alice"):
@@ -86,8 +158,13 @@ def add_test(risk, actor="alice", **changes):
     return call("POST", f"/risks/{risk}/tests", actor, {**TEST, **changes})["id"]
 
 
-def add_run(test, actor="alice", value=0.9, run_at=None):
-    body = {"value": value, "run_at": run_at or now(), "evidence": "evaluation report 7"}
+def new_evidence() -> str:
+    """A reference of its own for each run, so that no result looks repeated by accident."""
+    return f"evaluation report {next(REPORTS)}"
+
+
+def add_run(test, actor="alice", value=0.9, run_at=None, evidence=None):
+    body = {"value": value, "run_at": run_at or now(), "evidence": evidence or new_evidence()}
     return call("POST", f"/tests/{test}/runs", actor, body)
 
 
@@ -151,8 +228,17 @@ def approval(version, **changes):
     }
 
 
-def approve(version, actor="bob"):
-    return call("POST", f"/versions/{version}/approve", actor, approval(version))
+def accepted(*items, reason="Read and accepted."):
+    """The accepted_set_aside of an approval, spelled out item by item as (kind, id)."""
+    return [{"kind": kind, "id": record_id, "reason": reason} for kind, record_id in items]
+
+
+def approve(version, actor="bob", **changes):
+    return call("POST", f"/versions/{version}/approve", actor, approval(version, **changes))
+
+
+def set_aside(version):
+    return [(item["kind"], item["id"]) for item in read(version)["set_aside"]]
 
 
 def approved_system() -> Draft:

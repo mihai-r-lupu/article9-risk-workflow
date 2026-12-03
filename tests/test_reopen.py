@@ -2,7 +2,7 @@
 
 import pytest
 
-from helpers import (RISK, add_measure, add_risk, add_test, approve, approved_system, call,
+from helpers import (RISK, accepted, add_measure, add_risk, add_test, approve, approved_system, call,
                      complete_draft, gap_codes, read, record, refused, reopen, run_all_tests, submit)
 
 
@@ -39,7 +39,7 @@ def test_reopening_copies_the_assessment_without_results():
     add_test(outside)
     call("POST", f"/risks/{outside}/outside-scope", "alice", {"reason": "9(3)"})
     submit(draft.version)
-    approve(draft.version)
+    approve(draft.version, accepted_set_aside=accepted(("outside_scope_risk", outside)))
     source = read(draft.version)
 
     new = reopen(draft.system, reason="substantial_modification")

@@ -8,8 +8,18 @@ START = "0" * 64  # the "previous hash" of a system's first event
 HASHED = ("system_id", "version_id", "actor", "action", "data", "at", "previous_hash")
 APPROVAL_FIELDS = (
     "overall_residual_judgement", "overall_residual_acceptable", "next_review_date",
-    "approved_by", "approved_at", "approved_fingerprint",
+    "approved_by", "approved_at", "approved_fingerprint", "accepted_set_aside",
 )
+# The actions that move a version: (the state it must be in, the state it is in afterwards).
+# Every other action changes content, which only a draft allows.
+STEPS = {
+    "system_created": (None, "draft"),
+    "version_opened": (None, "draft"),
+    "version_submitted": ("draft", "in_review"),
+    "changes_requested": ("in_review", "draft"),
+    "version_approved": ("in_review", "approved"),
+    "version_superseded": ("approved", "superseded"),
+}
 
 
 def record(cursor, version, actor, action, data) -> None:
@@ -29,8 +39,25 @@ def record(cursor, version, actor, action, data) -> None:
     db.insert(cursor, "events", **{**event, "data": Json(event["data"])}, hash=content.digest(event))
 
 
+def replay(events):
+    """Each version's state as its events lead to it, or the first event that could not happen."""
+    states, numbers = {}, {}
+    for event in events:
+        before, after = STEPS.get(event["action"], ("draft", "draft"))
+        if states.get(event["version_id"]) != before:
+            return None, f"Event {event['id']} could not have happened at that point."
+        states[event["version_id"]] = after
+        if before is None:
+            numbers[event["version_id"]] = event["data"].get("number")
+    # Versions were opened in order, so only the last signed-off one can lack a later one.
+    signed_off = [version_id for version_id, state in states.items() if state in ("approved", "superseded")]
+    if signed_off and states[signed_off[-1]] == "superseded":
+        return None, f"Version {numbers[signed_off[-1]]} was superseded, but no later version was approved."
+    return states, None
+
+
 def verify(cursor, system_id) -> dict:
-    """Recompute the chain, then hold each signed-off version against its approval event."""
+    """Recompute the chain, replay the states, then hold each signed-off version to its approval."""
 
     def broken(problem):
         return {"ok": False, "problem": problem}
@@ -44,16 +71,25 @@ def verify(cursor, system_id) -> dict:
             return broken(f"Event {event['id']} does not match its hash.")
         previous = event["hash"]
 
+    states, problem = replay(events)
+    if problem:
+        return broken(problem)
+    versions = db.many(cursor, "SELECT * FROM versions WHERE system_id = %s ORDER BY number", system_id)
+    for version in versions:
+        if version["id"] not in states:
+            return broken(f"Version {version['number']} has no history.")
+    if set(states) - {version["id"] for version in versions}:
+        return broken("The history names a version that is not there.")
+    for version in versions:
+        if version["state"] != states[version["id"]]:
+            marked, replayed = (state.replace("_", " ") for state in (version["state"], states[version["id"]]))
+            return broken(f"Version {version['number']} is marked {marked}, but its history says {replayed}.")
+
     approvals = {e["version_id"]: e["data"] for e in events if e["action"] == "version_approved"}
-    signed_off = db.many(
-        cursor,
-        "SELECT * FROM versions WHERE system_id = %s AND state IN ('approved', 'superseded') ORDER BY number",
-        system_id,
-    )
-    for version in signed_off:
-        approval = approvals.get(version["id"])
-        if approval is None:
-            return broken(f"Version {version['number']} has no approval event.")
+    for version in versions:
+        if version["state"] not in ("approved", "superseded"):
+            continue
+        approval = approvals[version["id"]]
         if content.fingerprint(version, content.read(cursor, version)) != approval["approved_fingerprint"]:
             return broken(f"The content of version {version['number']} differs from what was approved.")
         for name in APPROVAL_FIELDS:

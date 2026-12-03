@@ -1,7 +1,8 @@
-"""Request bodies. Unknown fields are refused and text is trimmed.
+"""Request bodies, and the refusal bodies shown in /docs.
 
-In the *Patch models a field left out is left alone. `None` is accepted only where the
-type says so, so a required value cannot be cleared by sending null.
+In requests, unknown fields are refused and text is trimmed. In the *Patch models a field
+left out is left alone. `None` is accepted only where the type says so, so a required value
+cannot be cleared by sending null.
 """
 
 from datetime import date
@@ -49,11 +50,18 @@ class Reopen(Body):
     reason: Literal["scheduled_review", "substantial_modification", "post_market_data", "incident"]
 
 
+class Acceptance(Body):
+    kind: Required  # not a Literal: an unknown kind gets the "not on the list" refusal
+    id: Annotated[int, Field(strict=True)]
+    reason: Required
+
+
 class Approval(Body):
     fingerprint: Required
     overall_residual_judgement: Required
     overall_residual_acceptable: StrictBool
     next_review_date: date
+    accepted_set_aside: list[Acceptance] = []
 
 
 class NewRisk(Body):
@@ -110,3 +118,35 @@ class NewRun(Body):
     value: Number
     run_at: AwareDatetime
     evidence: Required
+
+
+# --- Refusal bodies ----------------------------------------------------------------------
+
+class Problem(BaseModel):
+    code: str
+    message: str
+
+
+class RecordRef(BaseModel):
+    type: str
+    id: int
+
+
+class Gap(BaseModel):
+    code: str
+    paragraph: str
+    message: str
+    record: RecordRef
+
+
+class SetAsideRef(BaseModel):
+    kind: str
+    id: int
+
+
+class SubmitConflict(Problem):
+    gaps: list[Gap] | None = None  # with code "incomplete"
+
+
+class ApproveConflict(SubmitConflict):
+    missing: list[SetAsideRef] | None = None  # with code "set_aside_not_accepted"

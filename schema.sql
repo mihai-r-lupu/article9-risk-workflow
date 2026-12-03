@@ -27,10 +27,11 @@ CREATE TABLE versions (
     opened_by        text NOT NULL,
     overall_residual_judgement  text,
     overall_residual_acceptable boolean,
-    next_review_date            date,
+    next_review_date            date CHECK (isfinite(next_review_date)),
     approved_by                 text,
-    approved_at                 timestamptz,
+    approved_at                 timestamptz CHECK (isfinite(approved_at)),
     approved_fingerprint        text,
+    accepted_set_aside          jsonb,  -- what the approver accepted: kind, id, reason
     UNIQUE (system_id, number)
 );
 
@@ -73,8 +74,8 @@ CREATE TABLE tests (
     risk_id          bigint NOT NULL REFERENCES risks,
     metric           text NOT NULL CHECK (metric <> ''),
     comparator       text NOT NULL CHECK (comparator IN ('>=', '<=')),
-    threshold        double precision NOT NULL,
-    pass_mark_set_at timestamptz NOT NULL,
+    threshold        double precision NOT NULL CHECK (threshold NOT IN ('NaN', 'Infinity', '-Infinity')),
+    pass_mark_set_at timestamptz NOT NULL CHECK (isfinite(pass_mark_set_at)),
     copied_from_id   bigint REFERENCES tests,  -- the same test in the version it was copied from
     withdrawn_reason text,
     changed_by       text NOT NULL
@@ -83,11 +84,11 @@ CREATE TABLE tests (
 CREATE TABLE runs (
     id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     test_id     bigint NOT NULL REFERENCES tests,
-    value       double precision NOT NULL,
-    run_at      timestamptz NOT NULL,
+    value       double precision NOT NULL CHECK (value NOT IN ('NaN', 'Infinity', '-Infinity')),
+    run_at      timestamptz NOT NULL CHECK (isfinite(run_at)),
     evidence    text NOT NULL CHECK (evidence <> ''),
     recorded_by text NOT NULL,
-    recorded_at timestamptz NOT NULL
+    recorded_at timestamptz NOT NULL CHECK (isfinite(recorded_at))
 );
 
 -- The history: one hash chain per system.
@@ -98,7 +99,7 @@ CREATE TABLE events (
     actor         text NOT NULL,
     action        text NOT NULL,
     data          json NOT NULL,  -- json, not jsonb: numbers are kept exactly as written
-    at            timestamptz NOT NULL,
+    at            timestamptz NOT NULL CHECK (isfinite(at)),
     previous_hash text NOT NULL,
     hash          text NOT NULL
 );

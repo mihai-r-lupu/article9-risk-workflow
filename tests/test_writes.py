@@ -2,31 +2,9 @@
 
 import pytest
 
-from helpers import (MEASURE, RISK, TEST, add_measure, add_risk, add_run, add_test, approve,
-                     approved_system, call, client, complete_draft, gap_codes, gaps, now, read, record,
-                     refused, reopen, shifted, submit)
-
-
-def run_body(run_at=None, value=0.9):
-    return {"value": value, "run_at": run_at or now(), "evidence": "evaluation report 7"}
-
-
-# Every request that changes content, aimed at a complete draft.
-WRITES = {
-    "change-version": lambda d: ("PATCH", f"/versions/{d.version}", {"misuse_note": "changed"}),
-    "add-risk": lambda d: ("POST", f"/versions/{d.version}/risks", RISK),
-    "change-risk": lambda d: ("PATCH", f"/risks/{d.risk}", {"hazard": "changed"}),
-    "withdraw-risk": lambda d: ("POST", f"/risks/{d.risk}/withdraw", {"reason": "error"}),
-    "outside-scope": lambda d: ("POST", f"/risks/{d.risk}/outside-scope", {"reason": "9(3)"}),
-    "in-scope": lambda d: ("POST", f"/risks/{d.risk}/in-scope", None),
-    "add-measure": lambda d: ("POST", f"/risks/{d.risk}/measures", MEASURE),
-    "change-measure": lambda d: ("PATCH", f"/measures/{d.measure}", {"description": "changed"}),
-    "withdraw-measure": lambda d: ("POST", f"/measures/{d.measure}/withdraw", {"reason": "error"}),
-    "add-test": lambda d: ("POST", f"/risks/{d.risk}/tests", TEST),
-    "change-test": lambda d: ("PATCH", f"/tests/{d.test}", {"threshold": 0.1}),
-    "withdraw-test": lambda d: ("POST", f"/tests/{d.test}/withdraw", {"reason": "error"}),
-    "add-run": lambda d: ("POST", f"/tests/{d.test}/runs", run_body()),
-}
+from helpers import (MEASURE, RISK, TEST, WRITES, accepted, add_measure, add_risk, add_run, add_test,
+                     approve, approved_system, call, client, complete_draft, gap_codes, gaps, now, read,
+                     record, refused, reopen, run_body, shifted, submit)
 
 
 # --- Check 5 -----------------------------------------------------------------------------
@@ -283,11 +261,16 @@ def test_copying_keeps_the_scope_mark_and_leaves_withdrawn_records_behind():
     draft = complete_draft()
     marked = add_risk(draft.version, hazard="outside")
     mark_outside(marked)
-    withdraw("risk", add_risk(draft.version, hazard="withdrawn risk"))
-    withdraw("measure", add_measure(draft.risk, description="withdrawn measure"))
-    withdraw("test", add_test(draft.risk, metric="withdrawn test"))
+    gone_risk = add_risk(draft.version, hazard="withdrawn risk")
+    withdraw("risk", gone_risk)
+    gone_measure = add_measure(draft.risk, description="withdrawn measure")
+    withdraw("measure", gone_measure)
+    gone_test = add_test(draft.risk, metric="withdrawn test")
+    withdraw("test", gone_test)
     submit(draft.version)
-    approve(draft.version)
+    approve(draft.version, accepted_set_aside=accepted(
+        ("withdrawn_measure", gone_measure), ("withdrawn_test", gone_test),
+        ("outside_scope_risk", marked), ("withdrawn_risk", gone_risk)))
 
     risks = read(reopen(draft.system)["id"])["content"]["risks"]
 

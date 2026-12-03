@@ -60,7 +60,8 @@ def test_the_approval_event_holds_every_approval_field():
 
     assert (event["action"], event["data"]) == ("version_approved", approval)
     assert set(approval) == {"overall_residual_judgement", "overall_residual_acceptable",
-                             "next_review_date", "approved_by", "approved_at", "approved_fingerprint"}
+                             "next_review_date", "approved_by", "approved_at", "approved_fingerprint",
+                             "accepted_set_aside"}
 
 
 @pytest.mark.parametrize("statement", [

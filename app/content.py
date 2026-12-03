@@ -11,6 +11,7 @@ TEXT_FIELDS = (
     "intended_purpose", "misuse_note", "interaction_note",
     "deployer_note", "vulnerable_note", "post_market_note",
 )
+PASS_MARK = ("metric", "comparator", "threshold")
 
 
 def plain(value):
@@ -65,7 +66,7 @@ def read(cursor, version) -> dict:
     for measure in measures:
         measures_of[measure.pop("risk_id")].append(measure)
     for test in tests:
-        old = {name: test.pop(f"old_{name}") for name in ("metric", "comparator", "threshold")}
+        old = {name: test.pop(f"old_{name}") for name in PASS_MARK}
         results = [{**run, "passed": passes(test, run["value"])} for run in runs_of[test["id"]]]
         tests_of[test.pop("risk_id")].append({
             **test,
@@ -141,4 +142,63 @@ def gaps(version_id, content) -> list[dict]:
             elif not test["passed"]:
                 gap("test_failed", "9(6)", "The latest run of this test does not meet its pass mark.",
                     "test", test["id"])
+    return found
+
+
+def earlier_results(cursor, version) -> dict:
+    """(value, evidence ignoring case) of every run in an earlier version: the latest such version."""
+    runs = db.many(
+        cursor,
+        "SELECT u.value, u.evidence, v.number FROM runs u JOIN tests t ON t.id = u.test_id "
+        "JOIN risks r ON r.id = t.risk_id JOIN versions v ON v.id = r.version_id "
+        "WHERE v.system_id = %s AND v.number < %s ORDER BY v.number",
+        version["system_id"], version["number"],
+    )
+    return {(run["value"], run["evidence"].casefold()): run["number"] for run in runs}
+
+
+def set_aside(cursor, version, content) -> list[dict]:
+    """What the version has put aside or reused. The approver accepts each one, with a reason."""
+    earlier = earlier_results(cursor, version)
+    found = []
+
+    def item(kind, record, **says):
+        found.append({"kind": kind, "id": record["id"], **says})
+
+    for risk in content["risks"]:
+        if risk["withdrawn_reason"] is not None:
+            item("withdrawn_risk", risk, hazard=risk["hazard"], reason=risk["withdrawn_reason"])
+        elif risk["outside_scope_reason"] is not None:
+            item("outside_scope_risk", risk, hazard=risk["hazard"], reason=risk["outside_scope_reason"])
+        for measure in risk["measures"]:
+            if measure["withdrawn_reason"] is not None:
+                item("withdrawn_measure", measure,
+                     description=measure["description"], reason=measure["withdrawn_reason"])
+        for test in risk["tests"]:
+            mark = {name: test[name] for name in PASS_MARK}
+            about = {"metric": test["metric"]}
+            changed = test["previous_pass_mark"] not in (None, mark)  # None: it was not copied
+            if changed:
+                about |= {"pass_mark": mark, "previous_pass_mark": test["previous_pass_mark"]}
+            if test["withdrawn_reason"] is not None:
+                item("withdrawn_test", test, **about, reason=test["withdrawn_reason"])
+            elif changed:  # a test is always copied from the version just before
+                item("changed_pass_mark", test, **about,
+                     why=f"The pass mark differs from version {version['number'] - 1}'s.")
+            for run in test["runs"]:
+                about = {"metric": test["metric"], "pass_mark": mark,
+                         **{name: run[name] for name in ("value", "run_at", "evidence")}}
+                if not run["passed"]:
+                    why = ("The risk was withdrawn." if risk["withdrawn_reason"] is not None
+                           else "The test was withdrawn." if test["withdrawn_reason"] is not None
+                           else "The risk was marked outside Article 9 scope."
+                           if risk["outside_scope_reason"] is not None
+                           else "A later run replaced it." if run is not test["runs"][-1]
+                           else None)  # it decides a live test in scope: a gap, not set aside
+                    if why:
+                        item("failed_run", run, **about, why=why)
+                number = earlier.get((run["value"], run["evidence"].casefold()))
+                if number:
+                    item("repeated_run", run, **about,
+                         why=f"Same value and evidence as a result in version {number}.")
     return found
