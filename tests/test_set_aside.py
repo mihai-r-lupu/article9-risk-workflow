@@ -45,6 +45,7 @@ def a_bit_of_everything():
     withdraw("measure", ids["measure"], "not feasible")
 
     ids["test"], ids["run on withdrawn test"] = measured_test(draft, "gone test", 0.1, "e1", risk)
+    add_run(ids["test"])  # it passed: not a failed run, although it no longer counts
     withdraw("test", ids["test"], "bad test")
 
     ids["withdrawn risk"] = add_risk(version, hazard="Gone hazard")
@@ -59,7 +60,8 @@ def a_bit_of_everything():
     mark_outside(ids["outside risk"])
 
     ids["later"], ids["replaced run"] = measured_test(draft, "retried", 0.1, "e4", risk)
-    add_run(ids["later"], value=0.9)
+    add_run(ids["later"])  # passing, then replaced itself
+    add_run(ids["later"])
 
     measured_test(draft, "still failing", 0.1, "e5", risk)  # decides: a gap, not set aside
     return ids
