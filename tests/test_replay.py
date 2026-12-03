@@ -5,32 +5,8 @@ import pytest
 from psycopg.rows import dict_row
 
 from app import content, history
-from helpers import (approved_system, call, complete_draft, new_system, reopen, run_all_tests, send_back,
-                     submit, approve, two_approved_versions, verify)
-
-
-def sql(database, statement, *params):
-    """What someone who can write to the database does. The statement must change one row."""
-    with psycopg.connect(database) as connection:
-        assert connection.execute(statement, params).rowcount == 1, statement
-
-
-def forge(database, version_id, action, data, system_id=None):
-    """Append an event the way the service would chain it, with the event triggers left on."""
-    with psycopg.connect(database, row_factory=dict_row) as connection:
-        cursor = connection.cursor()
-        version = cursor.execute("SELECT * FROM versions WHERE id = %s", [version_id]).fetchone()
-        version["system_id"] = system_id or version["system_id"]
-        history.record(cursor, version, "mallory", action, data)
-        return cursor.execute("SELECT max(id) AS id FROM events").fetchone()["id"]
-
-
-def broken(problem):
-    return {"ok": False, "problem": problem}
-
-
-def impossible(event_id):
-    return broken(f"Event {event_id} could not have happened at that point.")
+from helpers import (approve, approved_system, broken, call, complete_draft, forge, impossible, new_system,
+                     reopen, run_all_tests, send_back, sql, submit, two_approved_versions, verify)
 
 
 # --- Check 1: the states the rows claim --------------------------------------------------

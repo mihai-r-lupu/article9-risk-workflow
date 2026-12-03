@@ -46,7 +46,7 @@ def test_a_second_approval_supersedes_the_first():
 # --- Check 3: who may not approve --------------------------------------------------------
 
 def test_the_one_who_only_opened_the_version_cannot_approve_it():
-    """Red if contributors() leaves out opened_by."""
+    """Red if the opening of the version stops counting as work on it."""
     draft = approved_system()
     version = reopen(draft.system, actor="olga")["id"]
     run_all_tests(version, "alice")
@@ -57,7 +57,7 @@ def test_the_one_who_only_opened_the_version_cannot_approve_it():
 
 
 def test_one_who_ever_submitted_cannot_approve():
-    """Red if contributors() leaves out submitters. Sending back does not disqualify."""
+    """Red if worked_on() leaves out submitters, or counts sending back."""
     draft = complete_draft()
     submit(draft.version, "sam")
     send_back(draft.version, "bob")
@@ -68,7 +68,7 @@ def test_one_who_ever_submitted_cannot_approve():
 
 
 def test_one_who_changed_content_cannot_approve_even_after_it_was_overwritten():
-    """Red if contributors() leaves out the actors of content events."""
+    """Red if worked_on() leaves out the actors of content events."""
     draft = complete_draft()
     call("PATCH", f"/risks/{draft.risk}", "chris", {"hazard": "A first wording"})
     call("PATCH", f"/risks/{draft.risk}", "alice", {"hazard": "The final wording"})
@@ -102,7 +102,7 @@ def dana_writes_purpose(draft):
                                    dana_writes_note, dana_writes_purpose],
                          ids=["risk", "measure", "test", "note", "purpose"])
 def test_the_last_author_of_something_carried_over_cannot_approve(write):
-    """Red if contributors() leaves out that kind of last author, or copying loses it."""
+    """Red if worked_on() leaves out that kind of last author, or copying loses it."""
     draft = complete_draft()
     write(draft)
     submit(draft.version)

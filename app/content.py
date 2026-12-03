@@ -174,14 +174,19 @@ def set_aside(cursor, version, content) -> list[dict]:
             if measure["withdrawn_reason"] is not None:
                 item("withdrawn_measure", measure,
                      description=measure["description"], reason=measure["withdrawn_reason"])
+        new_tests = [  # added in this version, not copied, and live
+            {"id": test["id"], "metric": test["metric"], "pass_mark": {name: test[name] for name in PASS_MARK}}
+            for test in risk["tests"] if test["copied_from_id"] is None and test["withdrawn_reason"] is None
+        ]
         for test in risk["tests"]:
             mark = {name: test[name] for name in PASS_MARK}
-            about = {"metric": test["metric"]}
+            about = {"metric": test["metric"], "pass_mark": mark}
             changed = test["previous_pass_mark"] not in (None, mark)  # None: it was not copied
             if changed:
-                about |= {"pass_mark": mark, "previous_pass_mark": test["previous_pass_mark"]}
+                about["previous_pass_mark"] = test["previous_pass_mark"]
             if test["withdrawn_reason"] is not None:
-                item("withdrawn_test", test, **about, reason=test["withdrawn_reason"])
+                item("withdrawn_test", test, **about, new_tests_of_the_risk=new_tests,
+                     reason=test["withdrawn_reason"])
             elif changed:  # a test is always copied from the version just before
                 item("changed_pass_mark", test, **about,
                      why=f"The pass mark differs from version {version['number'] - 1}'s.")

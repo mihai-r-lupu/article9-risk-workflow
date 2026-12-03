@@ -63,7 +63,7 @@ def a_bit_of_everything():
     add_run(ids["later"])  # passing, then replaced itself
     add_run(ids["later"])
 
-    measured_test(draft, "still failing", 0.1, "e5", risk)  # decides: a gap, not set aside
+    ids["failing"], _ = measured_test(draft, "still failing", 0.1, "e5", risk)  # decides: a gap, not set aside
     return ids
 
 
@@ -121,13 +121,16 @@ def test_each_item_says_what_it_is():
         "why": "Same value and evidence as a result in version 1.",
     }
     dropped = {**TEST, "metric": "changed, then withdrawn"}
+    added = [{"id": ids[name], "metric": metric, "pass_mark": {**TEST, "metric": metric}}
+             for name, metric in (("later", "retried"), ("failing", "still failing"))]
     assert items["withdrawn_test", ids["dropped"]] == {
         "kind": "withdrawn_test", "id": ids["dropped"], "metric": "changed, then withdrawn",
         "pass_mark": {**dropped, "comparator": "<="}, "previous_pass_mark": dropped,
-        "reason": "wrong direction",
+        "new_tests_of_the_risk": added, "reason": "wrong direction",
     }
     assert items["withdrawn_test", ids["test"]] == {
-        "kind": "withdrawn_test", "id": ids["test"], "metric": "gone test", "reason": "bad test"}
+        "kind": "withdrawn_test", "id": ids["test"], "metric": "gone test",
+        "pass_mark": {**TEST, "metric": "gone test"}, "new_tests_of_the_risk": added, "reason": "bad test"}
     assert items["withdrawn_measure", ids["measure"]] == {
         "kind": "withdrawn_measure", "id": ids["measure"], "description": "Blind the names",
         "reason": "not feasible"}
@@ -148,6 +151,40 @@ def test_nothing_is_set_aside_in_a_plain_assessment():
     run_all_tests(version)
 
     assert (set_aside(draft.version), set_aside(version)) == ([], [])
+
+
+# --- Round 2, check 4: what replaced a withdrawn test ------------------------------------
+
+def test_a_withdrawn_test_shows_its_pass_mark_and_the_tests_added_to_its_risk():
+    """Red if a field is dropped, or the list holds a copied, a withdrawn or another risk's test."""
+    draft = complete_draft(test=False)
+    measured_test(draft, "ratio")
+    measured_test(draft, "copied and kept")
+    submit(draft.version)
+    approve(draft.version)
+    version = reopen(draft.system)["id"]
+    risk = read(version)["content"]["risks"][0]
+    strict = risk["tests"][0]["id"]
+    add_run(strict, value=0.75)  # it fails "at least 0.8"
+    withdraw("test", strict, "too strict")
+    looser = add_test(risk["id"], metric="ratio", threshold=0.7)
+    add_run(looser, value=0.75)
+    mistake = add_test(risk["id"], metric="typed by mistake")
+    withdraw("test", mistake)
+    other = add_risk(version, hazard="another risk")
+    add_test(other, metric="of another risk")
+    alone = add_risk(version, hazard="a risk with one test")
+    only = add_test(alone)
+    withdraw("test", only)
+
+    items = {item["id"]: item for item in read(version)["set_aside"] if item["kind"] == "withdrawn_test"}
+
+    mark = {**TEST, "metric": "ratio"}
+    replacement = [{"id": looser, "metric": "ratio", "pass_mark": {**mark, "threshold": 0.7}}]
+    assert items[strict]["pass_mark"] == mark
+    assert items[strict]["new_tests_of_the_risk"] == replacement
+    assert items[mistake]["new_tests_of_the_risk"] == replacement
+    assert items[only]["new_tests_of_the_risk"] == []
 
 
 # --- Check 7: repeated results -----------------------------------------------------------

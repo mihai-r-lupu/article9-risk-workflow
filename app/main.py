@@ -4,6 +4,7 @@ Every write to an existing system follows one order: lock the system, read the s
 the rules, change the rows, append the history event. All of it commits together or not at all.
 """
 
+import json
 from collections import defaultdict
 from datetime import timedelta
 from typing import Annotated
@@ -15,7 +16,7 @@ from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 from starlette.exceptions import HTTPException
 
-from . import content, db, history, models
+from . import content, db, history, models, signoff
 
 CLOCK_TOLERANCE = timedelta(seconds=60)  # how far ahead of this server a client's clock may be
 COPIED_TEXTS = ("intended_purpose", "misuse_note", "interaction_note", "deployer_note", "vulnerable_note")
@@ -99,7 +100,7 @@ def read_actor(x_actor: Annotated[str, Header(alias="X-Actor")]) -> str:
         x_actor = x_actor.encode("latin-1").decode("utf-8")  # headers arrive read as Latin-1
     except UnicodeError:
         pass
-    name = x_actor.strip().casefold()
+    name = signoff.person(x_actor)
     if not name:
         raise unnamed()
     return name
@@ -168,11 +169,18 @@ def changes_requested(cursor, version):
         return None
     event = db.one(
         cursor,
-        "SELECT actor, data, at FROM events WHERE version_id = %s AND action = 'changes_requested' "
-        "ORDER BY id DESC LIMIT 1",
+        "SELECT actor, data::text AS data, at FROM events "
+        "WHERE version_id = %s AND action = 'changes_requested' ORDER BY id DESC LIMIT 1",
         version["id"],
     )
-    return event and content.plain({"by": event["actor"], "reason": event["data"]["reason"], "at": event["at"]})
+    if not event:
+        return None
+    try:
+        reason = json.loads(event["data"])["reason"]
+        reason.encode()  # fails unless it is a text that an answer can carry
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        reason = None  # the event was not written by this service
+    return content.plain({"by": event["actor"], "reason": reason, "at": event["at"]})
 
 
 def view(cursor, version):
@@ -302,31 +310,13 @@ def request_changes(version_id: int, body: models.Reason, actor: Actor):
         return view(cursor, version)
 
 
-def contributors(cursor, version) -> set[str]:
-    """Everyone who may not approve this version."""
-    events = db.many(cursor, "SELECT actor, action FROM events WHERE version_id = %s", version["id"])
-    submitted = {e["actor"] for e in events if e["action"] == "version_submitted"}
-    changed_here = {e["actor"] for e in events if e["action"] not in history.STEPS}
-    # The last author of each text and record, which may date from an earlier version.
-    wrote_text = set(version["text_changed_by"].values())
-    wrote_record = {row["changed_by"] for row in db.many(
-        cursor,
-        "SELECT changed_by FROM risks WHERE version_id = %s "
-        "UNION SELECT m.changed_by FROM measures m JOIN risks r ON r.id = m.risk_id WHERE r.version_id = %s "
-        "UNION SELECT t.changed_by FROM tests t JOIN risks r ON r.id = t.risk_id WHERE r.version_id = %s",
-        *[version["id"]] * 3,
-    )}
-    return {version["opened_by"]} | submitted | changed_here | wrote_text | wrote_record
-
-
 def require_accepted(set_aside, acceptances):
     """The approver names each set-aside item of the version once, and nothing else."""
-    listed = [(item["kind"], item["id"]) for item in set_aside]
-    named = [(item.kind, item.id) for item in acceptances]
-    if len(named) != len(set(named)) or not set(named) <= set(listed):
+    unknown, missing = signoff.unmatched(set_aside, acceptances)
+    if unknown:
         raise Refused(422, "invalid_input",
                       "accepted_set_aside: each set-aside item of this version once, and nothing else.")
-    if missing := [{"kind": kind, "id": record_id} for kind, record_id in listed if (kind, record_id) not in named]:
+    if missing:
         raise Refused(409, "set_aside_not_accepted",
                       "Approval needs every set-aside item accepted, each with a reason.", missing=missing)
 
@@ -341,14 +331,15 @@ def approve(version_id: int, body: models.Approval, actor: Actor):
         if body.fingerprint != content.fingerprint(version, current):
             raise Refused(409, "stale_fingerprint",
                           "The content changed after you read it. Read it again before approving.")
-        if actor in contributors(cursor, version):
+        if signoff.worked_on(cursor, version, actor):
             raise Refused(403, "approver_conflict",
                           "You worked on this version, so someone else has to approve it.")
         require_complete(content.gaps(version_id, current))
-        if not body.overall_residual_acceptable:
+        if not signoff.judged_acceptable(body.overall_residual_judgement, body.overall_residual_acceptable):
             raise Refused(422, "residual_not_acceptable",
                           "Approval needs the overall residual risk to be judged acceptable.")
-        if body.next_review_date <= db.now().date():
+        approved_at = db.now()  # one reading: the day checked is the day recorded
+        if not signoff.reviewed_later(body.next_review_date, approved_at):
             raise Refused(422, "invalid_input", "next_review_date: must be after today.")
         require_accepted(content.set_aside(cursor, version, current), body.accepted_set_aside)
 
@@ -364,7 +355,7 @@ def approve(version_id: int, body: models.Approval, actor: Actor):
             overall_residual_judgement=body.overall_residual_judgement,
             overall_residual_acceptable=body.overall_residual_acceptable,
             next_review_date=body.next_review_date,
-            approved_by=actor, approved_at=db.now(), approved_fingerprint=body.fingerprint,
+            approved_by=actor, approved_at=approved_at, approved_fingerprint=body.fingerprint,
             accepted_set_aside=Jsonb([item.model_dump() for item in body.accepted_set_aside]),
         )
         approval = {name: version[name] for name in history.APPROVAL_FIELDS}

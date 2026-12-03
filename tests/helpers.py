@@ -5,8 +5,11 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import count
 
+import psycopg
 from fastapi.testclient import TestClient
+from psycopg.rows import dict_row
 
+from app import history
 from app.main import app
 
 client = TestClient(app)
@@ -56,7 +59,17 @@ def fits(value, schema) -> bool:
     return isinstance(value, {"string": str, "integer": int, "null": type(None)}[kind])
 
 
-client.event_hooks = {"response": [published]}
+# --- Every approval any test makes through the service is then checked ---------------------
+
+def signed_off_verifies(response):
+    """A scan of the whole run: red if the history check faults an approval the service made."""
+    if response.request.url.path.endswith("/approve") and response.status_code == 200:
+        response.read()
+        answer = client.get(f"/systems/{response.json()['system_id']}/history/verify").json()
+        assert answer.get("ok") is True, f"after an approval by the service, the history check says {answer}"
+
+
+client.event_hooks = {"response": [published, signed_off_verifies]}
 
 NOTES = {
     "misuse_note": "Recruiters may treat the ranking as a decision.",
@@ -273,3 +286,29 @@ def verify(system):
 
 def events(system):
     return call("GET", f"/systems/{system}/events")
+
+
+# --- What someone who can write to the database does ---------------------------------------
+
+def sql(database, statement, *params):
+    """What someone who can write to the database does. The statement must change one row."""
+    with psycopg.connect(database) as connection:
+        assert connection.execute(statement, params).rowcount == 1, statement
+
+
+def forge(database, version_id, action, data, system_id=None, actor="mallory"):
+    """Append an event the way the service would chain it, with the event triggers left on."""
+    with psycopg.connect(database, row_factory=dict_row) as connection:
+        cursor = connection.cursor()
+        version = cursor.execute("SELECT * FROM versions WHERE id = %s", [version_id]).fetchone()
+        version["system_id"] = system_id or version["system_id"]
+        history.record(cursor, version, actor, action, data)
+        return cursor.execute("SELECT max(id) AS id FROM events").fetchone()["id"]
+
+
+def broken(problem):
+    return {"ok": False, "problem": problem}
+
+
+def impossible(event_id):
+    return broken(f"Event {event_id} could not have happened at that point.")

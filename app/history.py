@@ -1,8 +1,10 @@
 """The history: one hash chain of events per system, and the check that nothing moved."""
 
+import json
+
 from psycopg.types.json import Json
 
-from . import content, db
+from . import content, db, signoff
 
 START = "0" * 64  # the "previous hash" of a system's first event
 HASHED = ("system_id", "version_id", "actor", "action", "data", "at", "previous_hash")
@@ -19,6 +21,11 @@ STEPS = {
     "changes_requested": ("in_review", "draft"),
     "version_approved": ("in_review", "approved"),
     "version_superseded": ("approved", "superseded"),
+}
+# What the data of these actions always carries. Every event's data is an object.
+ALWAYS = {
+    "system_created": ("number",), "version_opened": ("number",),
+    "changes_requested": ("reason",), "version_approved": APPROVAL_FIELDS,
 }
 
 
@@ -44,11 +51,13 @@ def replay(events):
     states, numbers = {}, {}
     for event in events:
         before, after = STEPS.get(event["action"], ("draft", "draft"))
-        if states.get(event["version_id"]) != before:
+        data = event["data"]
+        complete = isinstance(data, dict) and set(ALWAYS.get(event["action"], ())) <= data.keys()
+        if not complete or states.get(event["version_id"]) != before:
             return None, f"Event {event['id']} could not have happened at that point."
         states[event["version_id"]] = after
         if before is None:
-            numbers[event["version_id"]] = event["data"].get("number")
+            numbers[event["version_id"]] = data["number"]
     # Versions were opened in order, so only the last signed-off one can lack a later one.
     signed_off = [version_id for version_id, state in states.items() if state in ("approved", "superseded")]
     if signed_off and states[signed_off[-1]] == "superseded":
@@ -57,17 +66,28 @@ def replay(events):
 
 
 def verify(cursor, system_id) -> dict:
-    """Recompute the chain, replay the states, then hold each signed-off version to its approval."""
+    """Recompute the chain, replay the states, then hold each signed-off version to its approval
+    and to the sign-off rules."""
 
     def broken(problem):
         return {"ok": False, "problem": problem}
 
-    events = db.many(cursor, "SELECT * FROM events WHERE system_id = %s ORDER BY id", system_id)
+    events = db.many(  # data as text: it is read below, where unreadable data is a finding
+        cursor,
+        "SELECT id, system_id, version_id, actor, action, data::text AS data, at, previous_hash, hash "
+        "FROM events WHERE system_id = %s ORDER BY id",
+        system_id,
+    )
     previous = START
     for event in events:
         if event["previous_hash"] != previous:
             return broken(f"Event {event['id']} does not follow the event before it.")
-        if event["hash"] != content.digest({name: event[name] for name in HASHED}):
+        try:
+            event["data"] = json.loads(event["data"])
+            expected = content.digest({name: event[name] for name in HASHED})
+        except (ValueError, RecursionError):  # it cannot be written in the canonical form
+            expected = None
+        if event["hash"] != expected:
             return broken(f"Event {event['id']} does not match its hash.")
         previous = event["hash"]
 
@@ -85,14 +105,19 @@ def verify(cursor, system_id) -> dict:
             marked, replayed = (state.replace("_", " ") for state in (version["state"], states[version["id"]]))
             return broken(f"Version {version['number']} is marked {marked}, but its history says {replayed}.")
 
-    approvals = {e["version_id"]: e["data"] for e in events if e["action"] == "version_approved"}
-    for version in versions:
-        if version["state"] not in ("approved", "superseded"):
-            continue
-        approval = approvals[version["id"]]
+    approvals = {e["version_id"]: e for e in events if e["action"] == "version_approved"}
+    signed_off = [version for version in versions if version["state"] in ("approved", "superseded")]
+    for version in signed_off:
+        approval = approvals[version["id"]]["data"]
         if content.fingerprint(version, content.read(cursor, version)) != approval["approved_fingerprint"]:
             return broken(f"The content of version {version['number']} differs from what was approved.")
         for name in APPROVAL_FIELDS:
             if content.plain(version[name]) != approval[name]:
                 return broken(f"The {name} of version {version['number']} differs from its approval event.")
+    for version in signed_off:
+        event = approvals[version["id"]]
+        if event["data"]["approved_by"] != event["actor"]:
+            return broken(f"The approved_by of version {version['number']} differs from its approval event.")
+        if fault := signoff.broken_rule(cursor, version, event["actor"]):
+            return broken(f"Version {version['number']} was approved {fault}.")
     return {"ok": True, "events": len(events)}
