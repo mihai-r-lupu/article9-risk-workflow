@@ -3,8 +3,8 @@
 import psycopg
 import pytest
 
-from helpers import (add_measure, add_test, approved_system, call, complete_draft, events, new_system,
-                     send_back, submit, two_approved_versions, verify)
+from helpers import (account_id, add_measure, add_test, approved_system, call, complete_draft, events,
+                     new_system, send_back, submit, two_approved_versions, verify)
 
 
 # --- Check 8 -----------------------------------------------------------------------------
@@ -39,7 +39,7 @@ def test_every_other_kind_of_change_writes_one_event_with_its_values():
 
     written = events(draft.system)[seen:]
 
-    assert [(e["action"], e["actor"]) for e in written] == [
+    assert [(e["action"], e["actor_name"]) for e in written] == [
         ("risk_changed", "ana"), ("risk_marked_outside_scope", "ana"), ("risk_back_in_scope", "ana"),
         ("measure_changed", "ana"), ("measure_withdrawn", "ana"), ("test_changed", "ana"),
         ("test_withdrawn", "ana"), ("version_changed", "ana"), ("version_submitted", "alice"),
@@ -54,7 +54,7 @@ def test_every_other_kind_of_change_writes_one_event_with_its_values():
 def test_the_approval_event_holds_every_approval_field():
     """Red if the approval event drops a field."""
     draft = approved_system()
-    approval = call("GET", f"/versions/{draft.version}")["approval"]
+    approval = call("GET", f"/versions/{draft.version}", "reader")["approval"]
 
     event = events(draft.system)[-1]
 
@@ -65,7 +65,7 @@ def test_the_approval_event_holds_every_approval_field():
 
 
 @pytest.mark.parametrize("statement", [
-    "UPDATE events SET actor = 'mallory'", "DELETE FROM events", "TRUNCATE events",
+    "UPDATE events SET actor_name = 'mallory'", "DELETE FROM events", "TRUNCATE events",
 ], ids=["update", "delete", "truncate"])
 def test_the_database_refuses_to_change_or_remove_events(database, statement):
     """Red if the matching trigger is dropped from schema.sql."""
@@ -82,14 +82,14 @@ NTH_EVENT = "id = (SELECT id FROM events ORDER BY id OFFSET {} LIMIT 1)"
 
 
 @pytest.mark.parametrize("tampering, problem", [
-    ("UPDATE events SET actor = 'mallory' WHERE " + NTH_EVENT.format(2), "does not match its hash"),
+    ("UPDATE events SET actor_name = 'mallory' WHERE " + NTH_EVENT.format(2), "does not match its hash"),
     ("DELETE FROM events WHERE " + NTH_EVENT.format(3), "does not follow"),
     ("DELETE FROM events WHERE " + NTH_EVENT.format(0), "does not follow"),
     ("UPDATE risks SET severity = 1 WHERE version_id = "
      "(SELECT id FROM versions WHERE state = 'approved')", "content of version 2 differs"),
     ("UPDATE risks SET severity = 1 WHERE version_id = "
      "(SELECT id FROM versions WHERE state = 'superseded')", "content of version 1 differs"),
-    ("UPDATE versions SET approved_by = 'mallory' WHERE state = 'approved'",
+    ("UPDATE versions SET approved_by = opened_by WHERE state = 'approved'",
      "approved_by of version 2 differs"),
 ], ids=["edited-event", "removed-middle", "removed-first", "edited-approved-risk",
         "edited-superseded-risk", "edited-approver"])
@@ -120,6 +120,6 @@ def test_the_database_refuses_a_second_approved_or_open_version(database, existi
         with pytest.raises(psycopg.errors.UniqueViolation) as refusal:
             connection.execute(
                 "INSERT INTO versions (system_id, number, state, reason, intended_purpose, opened_by) "
-                "VALUES (%s, 2, %s, 'incident', 'x', 'mallory')", [system, second])
+                "VALUES (%s, 2, %s, 'incident', 'x', %s)", [system, second, account_id("mallory")])
 
     assert refusal.value.diag.constraint_name == index

@@ -13,7 +13,8 @@ import pytest
 from psycopg.conninfo import conninfo_to_dict
 
 from app import main
-from helpers import (RISK, approval, approved_system, complete_draft, gaps, read, send, submit, verify)
+from helpers import (RISK, account, account_id, approval, approved_system, complete_draft, gaps, read, send,
+                     submit, verify)
 
 
 def wait_until_waiting(database, count):
@@ -31,10 +32,13 @@ def wait_until_waiting(database, count):
     raise AssertionError(f"expected {count} requests waiting on a lock, saw {waiting}")
 
 
-def race(database, *requests):
+def race(database, *requests, lock="LOCK TABLE events IN EXCLUSIVE MODE"):
     """Send the requests one after the other while none of them can finish."""
+    for request in requests:
+        if len(request) > 2 and request[2]:
+            account(request[2])  # made and signed in before anything is locked
     with ThreadPoolExecutor() as pool, psycopg.connect(database) as blocker:
-        blocker.execute("LOCK TABLE events IN EXCLUSIVE MODE")
+        blocker.execute(lock)
         started = []
         for count, request in enumerate(requests, start=1):
             started.append(pool.submit(send, *request))
@@ -57,7 +61,7 @@ def test_two_approvals_give_exactly_one_success(database):
     responses = race(database, ("POST", url, "bob", body), ("POST", url, "carol", body))
 
     assert outcomes(responses) == [(200, None), (409, "wrong_state")]
-    assert read(draft.version)["approval"]["approved_by"] == "bob"
+    assert read(draft.version)["approval"]["approved_by"] == account_id("bob")
     assert verify(draft.system)["ok"] is True
 
 

@@ -7,16 +7,17 @@ the rules, change the rows, append the history event. All of it commits together
 import json
 from collections import defaultdict
 from datetime import timedelta
-from typing import Annotated
 
 import psycopg
-from fastapi import Depends, FastAPI, Header
+from fastapi import Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg.types.json import Jsonb
 from starlette.exceptions import HTTPException
 
-from . import content, db, history, models, signoff
+from . import content, db, history, models, sign_in, signoff
+from .models import Refused, not_found, refusals
+from .sign_in import Actor
 
 CLOCK_TOLERANCE = timedelta(seconds=60)  # how far ahead of this server a client's clock may be
 COPIED_TEXTS = ("intended_purpose", "misuse_note", "interaction_note", "deployer_note", "vulnerable_note")
@@ -29,23 +30,27 @@ OWNING_VERSION = {
              "JOIN tests t ON t.risk_id = r.id WHERE t.id = %s",
 }
 
-app = FastAPI(title="Article 9 risk management")
+# Every route asks who is signed in (sign_in.OPEN excepted), and any route can answer 401.
+app = FastAPI(title="Article 9 risk management", dependencies=[Depends(sign_in.signed_in)],
+              responses=refusals(401))
+app.include_router(sign_in.router)
+
+
+def openapi():
+    """The open routes ask for no token, so /docs shows none for them."""
+    schema = FastAPI.openapi(app)
+    for method, path in sign_in.OPEN:
+        schema["paths"][path][method.lower()].pop("security", None)
+    return schema
+
+
+app.openapi = openapi
 
 
 # --- Errors: always {"code": ..., "message": ...} ---------------------------------------
 
-class Refused(Exception):
-    def __init__(self, status, code, message, **extra):
-        self.status, self.body = status, {"code": code, "message": message, **extra}
-
-
 def error(status, code, message):
     return JSONResponse({"code": code, "message": message}, status)
-
-
-def refusals(*statuses, conflict=models.Problem):
-    """What /docs shows for a route: each status it can refuse with, and the body then sent."""
-    return {status: {"model": conflict if status == 409 else models.Problem} for status in statuses}
 
 
 # A change to something that exists, sent with a body. 400: the body cannot be read at all,
@@ -55,13 +60,11 @@ CHANGE = refusals(400, 401, 404, 409, 422)
 
 @app.exception_handler(Refused)
 def refused(request, refusal):
-    return JSONResponse(refusal.body, refusal.status)
+    return JSONResponse(refusal.body, refusal.status, refusal.headers)
 
 
 @app.exception_handler(RequestValidationError)
 def invalid_request(request, exception):
-    if any(fault["loc"] == ("header", "X-Actor") for fault in exception.errors()):
-        return refused(request, unnamed())  # no name at all is "who are you", not "bad input"
     # Name the field and the fault; never echo the value (NaN cannot even be written as JSON).
     first = exception.errors()[0]
     field = ".".join(str(part) for part in first["loc"] if part != "body")
@@ -82,31 +85,6 @@ def clash(request, exception):
 @app.exception_handler(psycopg.DataError)
 def unstorable(request, exception):
     return error(422, "invalid_input", "The database cannot store this value.")
-
-
-def not_found(what):
-    return Refused(404, "not_found", f"Unknown {what}.")
-
-
-def unnamed():
-    return Refused(401, "unauthenticated", "Send your name in the X-Actor header.")
-
-
-# --- Identity ----------------------------------------------------------------------------
-
-def read_actor(x_actor: Annotated[str, Header(alias="X-Actor")]) -> str:
-    """The one place identity is read. Real sign-in replaces this function."""
-    try:
-        x_actor = x_actor.encode("latin-1").decode("utf-8")  # headers arrive read as Latin-1
-    except UnicodeError:
-        pass
-    name = signoff.person(x_actor)
-    if not name:
-        raise unnamed()
-    return name
-
-
-Actor = Annotated[str, Depends(read_actor)]
 
 
 # --- Locking and the rules shared by writes ----------------------------------------------
@@ -149,7 +127,7 @@ def require_state(version, state, move):
 
 
 def add(cursor, version, actor, table, action, **values):
-    row = db.insert(cursor, table, **values, changed_by=actor)
+    row = db.insert(cursor, table, **values, changed_by=actor.id)
     history.record(cursor, version, actor, action, row)
     return content.plain(row)
 
@@ -158,7 +136,7 @@ def change(cursor, version, actor, table, row, values, action):
     """Apply what differs. A request that changes nothing writes nothing and credits nobody."""
     values = {name: value for name, value in values.items() if row[name] != value}
     if values:
-        row = db.update(cursor, table, row["id"], **values, changed_by=actor)
+        row = db.update(cursor, table, row["id"], **values, changed_by=actor.id)
         history.record(cursor, version, actor, action, row)
     return content.plain(row)
 
@@ -169,7 +147,7 @@ def changes_requested(cursor, version):
         return None
     event = db.one(
         cursor,
-        "SELECT actor, data::text AS data, at FROM events "
+        "SELECT actor, actor_name, data::text AS data, at FROM events "
         "WHERE version_id = %s AND action = 'changes_requested' ORDER BY id DESC LIMIT 1",
         version["id"],
     )
@@ -180,7 +158,8 @@ def changes_requested(cursor, version):
         reason.encode()  # fails unless it is a text that an answer can carry
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
         reason = None  # the event was not written by this service
-    return content.plain({"by": event["actor"], "reason": reason, "at": event["at"]})
+    return content.plain(
+        {"by": event["actor"], "by_name": event["actor_name"], "reason": reason, "at": event["at"]})
 
 
 def view(cursor, version):
@@ -221,8 +200,8 @@ def create_system(body: models.NewSystem, actor: Actor):
     with db.transaction() as cursor:
         system = db.insert(cursor, "systems", name=body.name)
         version = db.insert(
-            cursor, "versions", system_id=system["id"], number=1, reason="initial", opened_by=actor,
-            intended_purpose=body.intended_purpose, text_changed_by=Jsonb({"intended_purpose": actor}),
+            cursor, "versions", system_id=system["id"], number=1, reason="initial", opened_by=actor.id,
+            intended_purpose=body.intended_purpose, text_changed_by=Jsonb({"intended_purpose": actor.id}),
         )
         created = {**body.model_dump(), "number": 1, "reason": "initial"}
         history.record(cursor, version, actor, "system_created", created)
@@ -240,7 +219,7 @@ def reopen(system_id: int, body: models.Reopen, actor: Actor):
         authors = {name: who for name, who in source["text_changed_by"].items() if name in COPIED_TEXTS}
         version = db.insert(
             cursor, "versions", system_id=system_id, number=source["number"] + 1, reason=body.reason,
-            opened_by=actor, text_changed_by=Jsonb(authors), **{name: source[name] for name in COPIED_TEXTS},
+            opened_by=actor.id, text_changed_by=Jsonb(authors), **{name: source[name] for name in COPIED_TEXTS},
         )
         copy_records(cursor, source["id"], version["id"])
         opened = {"number": version["number"], "copied_from": source["number"],
@@ -280,7 +259,7 @@ def change_version(version_id: int, body: models.VersionPatch, actor: Actor):
         version = locked_version(cursor, "versions", version_id)
         values = {k: v for k, v in body.model_dump(exclude_unset=True).items() if version[k] != v}
         if values:
-            authors = {**version["text_changed_by"], **dict.fromkeys(values, actor)}
+            authors = {**version["text_changed_by"], **dict.fromkeys(values, actor.id)}
             version = db.update(cursor, "versions", version_id, **values, text_changed_by=Jsonb(authors))
             history.record(cursor, version, actor, "version_changed", values)
         return view(cursor, version)
@@ -331,7 +310,7 @@ def approve(version_id: int, body: models.Approval, actor: Actor):
         if body.fingerprint != content.fingerprint(version, current):
             raise Refused(409, "stale_fingerprint",
                           "The content changed after you read it. Read it again before approving.")
-        if signoff.worked_on(cursor, version, actor):
+        if signoff.worked_on(cursor, version, actor.id):
             raise Refused(403, "approver_conflict",
                           "You worked on this version, so someone else has to approve it.")
         require_complete(content.gaps(version_id, current))
@@ -355,7 +334,7 @@ def approve(version_id: int, body: models.Approval, actor: Actor):
             overall_residual_judgement=body.overall_residual_judgement,
             overall_residual_acceptable=body.overall_residual_acceptable,
             next_review_date=body.next_review_date,
-            approved_by=actor, approved_at=approved_at, approved_fingerprint=body.fingerprint,
+            approved_by=actor.id, approved_at=approved_at, approved_fingerprint=body.fingerprint,
             accepted_set_aside=Jsonb([item.model_dump() for item in body.accepted_set_aside]),
         )
         approval = {name: version[name] for name in history.APPROVAL_FIELDS}
@@ -466,7 +445,7 @@ def record_run(test_id: int, body: models.NewRun, actor: Actor):
                               "This test was copied from an approved version. "
                               "The run must be dated after that approval.")
         run = db.insert(cursor, "runs", test_id=test_id, **body.model_dump(),
-                        recorded_by=actor, recorded_at=received)
+                        recorded_by=actor.id, recorded_at=received)
         history.record(cursor, version, actor, "run_recorded", run)
         return content.plain({**run, "passed": content.passes(test, run["value"])})
 

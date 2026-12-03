@@ -2,8 +2,8 @@
 
 import pytest
 
-from helpers import (MEASURE, RISK, TEST, WRITES, accepted, add_measure, add_risk, add_run, add_test,
-                     approve, approved_system, call, client, complete_draft, gap_codes, gaps, now, read,
+from helpers import (MEASURE, RISK, TEST, WRITES, accepted, account, add_measure, add_risk, add_run, add_test,
+                     approve, approved_system, bearer, call, client, complete_draft, gap_codes, gaps, now, read,
                      record, refused, reopen, run_body, shifted, submit)
 
 
@@ -97,7 +97,9 @@ def test_numbers_that_are_not_finite_are_refused(where, number):
         text = f'{{"metric": "m", "comparator": ">=", "threshold": {number}}}'
     before = read(draft.version)["fingerprint"]
 
-    response = client.post(url, content=text, headers={"X-Actor": "alice", "Content-Type": "application/json"})
+    headers = {**bearer(account()["token"]), "Content-Type": "application/json"}
+
+    response = client.post(url, content=text, headers=headers)
 
     assert (response.status_code, response.json()["code"]) == (422, "invalid_input"), response.text
     assert read(draft.version)["fingerprint"] == before

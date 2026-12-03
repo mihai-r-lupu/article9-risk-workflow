@@ -2,17 +2,16 @@
 
 import pytest
 
-from helpers import client, complete_draft, now, read, refused, shifted
+from helpers import account, bearer, client, complete_draft, now, read, refused, shifted
 
 
-@pytest.mark.parametrize("actor", [None, "   "], ids=["absent", "blank"])
-def test_a_change_without_a_name_is_refused(actor):
-    """Red if read_actor accepts an empty name."""
+def test_a_change_without_signing_in_changes_nothing():
+    """Red if a change is let through without a token."""
     draft = complete_draft()
     before = read(draft.version)["fingerprint"]
 
-    refused(401, "unauthenticated", "PATCH", f"/versions/{draft.version}", actor, {"misuse_note": "x"})
-    refused(401, "unauthenticated", "POST", "/systems", actor, {"name": "n", "intended_purpose": "p"})
+    refused(401, "unauthenticated", "PATCH", f"/versions/{draft.version}", None, {"misuse_note": "x"})
+    refused(401, "unauthenticated", "POST", "/systems", None, {"name": "n", "intended_purpose": "p"})
 
     assert read(draft.version)["fingerprint"] == before
 
@@ -59,7 +58,8 @@ def test_a_run_time_without_a_time_zone_is_refused():
 
 def test_a_body_that_is_not_json_is_a_422():
     """Red if the validation-error handler is removed."""
-    response = client.post("/systems", content="{", headers={"X-Actor": "alice",
-                                                            "Content-Type": "application/json"})
+    headers = {**bearer(account()["token"]), "Content-Type": "application/json"}
+
+    response = client.post("/systems", content="{", headers=headers)
 
     assert (response.status_code, response.json()["code"]) == (422, "invalid_input"), response.text

@@ -10,6 +10,8 @@ import psycopg
 import pytest
 from psycopg.conninfo import make_conninfo
 
+import helpers
+
 SCHEMA = (Path(__file__).parent.parent / "schema.sql").read_text()
 
 
@@ -30,6 +32,7 @@ def server_url():
 @pytest.fixture(autouse=True)
 def database(server_url, monkeypatch):
     """Empty tables for each test, in a PostgreSQL schema of its own."""
+    helpers.forget()
     name = f"art9_{uuid.uuid4().hex}"
     with psycopg.connect(server_url, autocommit=True) as connection:
         connection.execute(f"CREATE SCHEMA {name}")

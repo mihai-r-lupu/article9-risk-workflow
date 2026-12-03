@@ -5,8 +5,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app import db
-from helpers import (add_run, add_test, approval, approve, approved_system, call, complete_draft, read,
-                     refused, reopen, run_all_tests, send_back, submit, two_approved_versions)
+from helpers import (account, account_id, add_run, add_test, approval, approve, approved_system, call,
+                     complete_draft, read, refused, reopen, run_all_tests, send_back, submit, token_of,
+                     two_approved_versions)
 
 CONFLICT = "You worked on this version, so someone else has to approve it."
 
@@ -29,7 +30,8 @@ def test_a_second_approval_supersedes_the_first():
 
     first = read(draft.version)
     assert first["state"] == "approved"
-    assert (first["approval"]["approved_by"], first["approval"]["approved_fingerprint"]) == ("bob", seen)
+    assert (first["approval"]["approved_by"], first["approval"]["approved_fingerprint"]) == (
+        account_id("bob"), seen)
     assert datetime.fromisoformat(first["approval"]["approved_at"]) <= datetime.now(timezone.utc)
 
     second = reopen(draft.system)["id"]
@@ -37,7 +39,7 @@ def test_a_second_approval_supersedes_the_first():
     submit(second)
     approve(second, "carol")
 
-    assert (read(second)["state"], read(second)["approval"]["approved_by"]) == ("approved", "carol")
+    assert (read(second)["state"], read(second)["approval"]["approved_by"]) == ("approved", account_id("carol"))
     superseded = read(draft.version)
     assert superseded["state"] == "superseded"
     assert superseded["approval"] == first["approval"]
@@ -136,16 +138,6 @@ def test_setting_the_purpose_at_creation_counts_in_later_versions():
     refuse_approver(later, "erin")
 
 
-@pytest.mark.parametrize("author, approver", [("alice", "  ALICE "), ("Zoë", " ZOË")],
-                         ids=["ascii", "non-ascii"])
-def test_names_differing_in_case_or_spaces_are_one_person(author, approver):
-    """Red if read_actor stops trimming, case-folding, or reading the header as UTF-8."""
-    draft = complete_draft(author)
-    submit(draft.version, author)
-
-    refuse_approver(draft.version, approver)
-
-
 # --- Check 4 -----------------------------------------------------------------------------
 
 def test_a_fingerprint_read_before_a_change_is_refused():
@@ -229,10 +221,12 @@ def test_sending_back_needs_a_reason(body):
 def test_a_review_is_due_from_its_date_for_the_approved_version_only(monkeypatch):
     """Red if the list drops the review day itself, or includes a superseded version."""
     first, second = two_approved_versions()  # both reviews are dated tomorrow
-    assert call("GET", "/reviews/due") == []
+    assert call("GET", "/reviews/due", "reader") == []
 
+    reader = account("reader")
     monkeypatch.setattr(db, "now", lambda: datetime.now(timezone.utc) + timedelta(days=1))
-    due = call("GET", "/reviews/due")
+    reader["token"] = token_of(reader["email"])  # the one signed in before has run out by then
+    due = call("GET", "/reviews/due", "reader")
 
     assert [(item["system_id"], item["version_id"], item["number"]) for item in due] == [
         (first.system, second, 2)

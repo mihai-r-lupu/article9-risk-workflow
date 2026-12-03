@@ -2,6 +2,45 @@
 --     psql "$DATABASE_URL" -f schema.sql
 -- Nothing in the service deletes a row.
 
+CREATE TABLE companies (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name       text NOT NULL CHECK (name <> ''),
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Accounts are disabled, never deleted. Every "by" column below holds an account's id.
+CREATE TABLE accounts (
+    id                    bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company_id            bigint NOT NULL REFERENCES companies,
+    email                 text NOT NULL CHECK (email <> ''),
+    email_key             text NOT NULL UNIQUE,  -- the email trimmed and case-folded
+    name                  text NOT NULL CHECK (name <> ''),
+    admin                 boolean NOT NULL,
+    password_hash         text,  -- Argon2id, carrying its settings; NULL until chosen
+    setup_code_hash       text,  -- SHA-256 of the one-time code; NULL once used
+    setup_code_expires_at timestamptz,
+    created_by            bigint REFERENCES accounts,  -- NULL for the first admin
+    created_at            timestamptz NOT NULL,
+    disabled_by           bigint REFERENCES accounts,
+    disabled_at           timestamptz
+);
+
+CREATE TABLE tokens (
+    digest       text PRIMARY KEY,  -- SHA-256 of the token, which is not stored
+    account_id   bigint NOT NULL REFERENCES accounts,
+    created_at   timestamptz NOT NULL,
+    last_used_at timestamptz NOT NULL,
+    ended_at     timestamptz
+);
+
+CREATE TABLE sign_in_failures (
+    id      bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    address text NOT NULL,  -- the connection's peer
+    email   text NOT NULL,  -- trimmed and case-folded
+    at      timestamptz NOT NULL
+);
+CREATE INDEX sign_in_failures_by_address ON sign_in_failures (address, at);
+
 CREATE TABLE systems (
     id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name       text NOT NULL CHECK (name <> ''),
@@ -23,12 +62,12 @@ CREATE TABLE versions (
     deployer_note    text NOT NULL DEFAULT '',  -- 9(5), last subparagraph
     vulnerable_note  text NOT NULL DEFAULT '',  -- 9(9)
     post_market_note text NOT NULL DEFAULT '',  -- 9(2)(c)
-    text_changed_by  jsonb NOT NULL DEFAULT '{}',  -- who last changed the purpose and each note
-    opened_by        text NOT NULL,
+    text_changed_by  jsonb NOT NULL DEFAULT '{}',  -- account that last changed the purpose and each note
+    opened_by        bigint NOT NULL REFERENCES accounts,
     overall_residual_judgement  text,
     overall_residual_acceptable boolean,
     next_review_date            date CHECK (isfinite(next_review_date)),
-    approved_by                 text,
+    approved_by                 bigint REFERENCES accounts,
     approved_at                 timestamptz CHECK (isfinite(approved_at)),
     approved_fingerprint        text,
     accepted_set_aside          jsonb,  -- what the approver accepted: kind, id, reason
@@ -54,7 +93,7 @@ CREATE TABLE risks (
     rationale            text NOT NULL DEFAULT '',
     outside_scope_reason text,  -- 9(3); NULL means in scope
     withdrawn_reason     text,  -- NULL means live
-    changed_by           text NOT NULL
+    changed_by           bigint NOT NULL REFERENCES accounts
 );
 
 CREATE TABLE measures (
@@ -66,7 +105,7 @@ CREATE TABLE measures (
     requirements     integer[] NOT NULL DEFAULT '{}'
                      CHECK (requirements <@ ARRAY[10, 11, 12, 13, 14, 15]),  -- Articles affected
     withdrawn_reason text,
-    changed_by       text NOT NULL
+    changed_by       bigint NOT NULL REFERENCES accounts
 );
 
 CREATE TABLE tests (
@@ -78,7 +117,7 @@ CREATE TABLE tests (
     pass_mark_set_at timestamptz NOT NULL CHECK (isfinite(pass_mark_set_at)),
     copied_from_id   bigint REFERENCES tests,  -- the same test in the version it was copied from
     withdrawn_reason text,
-    changed_by       text NOT NULL
+    changed_by       bigint NOT NULL REFERENCES accounts
 );
 
 CREATE TABLE runs (
@@ -87,7 +126,7 @@ CREATE TABLE runs (
     value       double precision NOT NULL CHECK (value NOT IN ('NaN', 'Infinity', '-Infinity')),
     run_at      timestamptz NOT NULL CHECK (isfinite(run_at)),
     evidence    text NOT NULL CHECK (evidence <> ''),
-    recorded_by text NOT NULL,
+    recorded_by bigint NOT NULL REFERENCES accounts,
     recorded_at timestamptz NOT NULL CHECK (isfinite(recorded_at))
 );
 
@@ -96,7 +135,8 @@ CREATE TABLE events (
     id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     system_id     bigint NOT NULL REFERENCES systems,
     version_id    bigint NOT NULL REFERENCES versions,
-    actor         text NOT NULL,
+    actor         bigint NOT NULL REFERENCES accounts,
+    actor_name    text NOT NULL,  -- the account's name at that moment
     action        text NOT NULL,
     data          json NOT NULL,  -- json, not jsonb: numbers are kept exactly as written
     at            timestamptz NOT NULL CHECK (isfinite(at)),

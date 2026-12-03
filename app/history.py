@@ -7,7 +7,7 @@ from psycopg.types.json import Json
 from . import content, db, signoff
 
 START = "0" * 64  # the "previous hash" of a system's first event
-HASHED = ("system_id", "version_id", "actor", "action", "data", "at", "previous_hash")
+HASHED = ("system_id", "version_id", "actor", "actor_name", "action", "data", "at", "previous_hash")
 APPROVAL_FIELDS = (
     "overall_residual_judgement", "overall_residual_acceptable", "next_review_date",
     "approved_by", "approved_at", "approved_fingerprint", "accepted_set_aside",
@@ -30,14 +30,18 @@ ALWAYS = {
 
 
 def record(cursor, version, actor, action, data) -> None:
-    """Append one event. The caller holds the system lock, so the chain cannot fork."""
+    """Append one event, with the actor's id and the name the account has now.
+
+    The caller holds the system lock, so the chain cannot fork.
+    """
     last = db.one(
         cursor, "SELECT hash FROM events WHERE system_id = %s ORDER BY id DESC LIMIT 1", version["system_id"]
     )
     event = {
         "system_id": version["system_id"],
         "version_id": version["id"],
-        "actor": actor,
+        "actor": actor.id,
+        "actor_name": actor.name,
         "action": action,
         "data": content.plain(data),
         "at": db.now(),
@@ -74,7 +78,7 @@ def verify(cursor, system_id) -> dict:
 
     events = db.many(  # data as text: it is read below, where unreadable data is a finding
         cursor,
-        "SELECT id, system_id, version_id, actor, action, data::text AS data, at, previous_hash, hash "
+        "SELECT id, system_id, version_id, actor, actor_name, action, data::text AS data, at, previous_hash, hash "
         "FROM events WHERE system_id = %s ORDER BY id",
         system_id,
     )

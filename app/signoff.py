@@ -16,16 +16,11 @@ TEXT = TypeAdapter(models.Required, config=ConfigDict(str_strip_whitespace=True)
 ACCEPTANCES = TypeAdapter(list[models.Acceptance])
 
 
-def person(name: str) -> str:
-    """One spelling of a name: how identity is read, and how names are compared."""
-    return name.strip().casefold()
-
-
-def worked_on(cursor, version, name) -> bool:
-    """Whether this person opened, changed or submitted the version, or last wrote part of it."""
+def worked_on(cursor, version, account_id) -> bool:
+    """Whether this account opened, changed or submitted the version, or last wrote part of it."""
     # The last author of each text and record, which may date from an earlier version.
     wrote_text = version["text_changed_by"]
-    if not isinstance(wrote_text, dict) or not all(isinstance(who, str) for who in wrote_text.values()):
+    if not isinstance(wrote_text, dict) or not all(type(who) is int for who in wrote_text.values()):
         return True  # altered in the database: nobody can be ruled out
     wrote_record = db.many(
         cursor,
@@ -35,9 +30,9 @@ def worked_on(cursor, version, name) -> bool:
         *[version["id"]] * 3,
     )
     events = db.many(cursor, "SELECT actor, action FROM events WHERE version_id = %s", version["id"])
-    names = [event["actor"] for event in events if event["action"] not in DECISIONS]
-    names += [*wrote_text.values(), *(row["changed_by"] for row in wrote_record)]
-    return person(name) in map(person, names)
+    workers = [event["actor"] for event in events if event["action"] not in DECISIONS]
+    workers += [*wrote_text.values(), *(row["changed_by"] for row in wrote_record)]
+    return account_id in workers
 
 
 def judged_acceptable(judgement, acceptable) -> bool:

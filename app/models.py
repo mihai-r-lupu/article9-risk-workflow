@@ -1,16 +1,37 @@
-"""Request bodies, and the refusal bodies shown in /docs.
+"""Request bodies, refusals, and the refusal bodies shown in /docs.
 
-In requests, unknown fields are refused and text is trimmed. In the *Patch models a field
-left out is left alone. `None` is accepted only where the type says so, so a required value
-cannot be cleared by sending null.
+In requests, unknown fields are refused and text is trimmed, passwords excepted. In the *Patch
+models a field left out is left alone. `None` is accepted only where the type says so, so a
+required value cannot be cleared by sending null.
 """
 
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StrictBool
+from pydantic import (AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, StrictBool,
+                      StringConstraints)
+
+
+def has_at(email: str) -> str:
+    if "@" not in email:
+        raise ValueError("an email address contains @")
+    return email
+
+
+def writable_as_utf8(text: str) -> str:
+    try:
+        text.encode()
+    except UnicodeError:
+        raise ValueError("not text that can be written as UTF-8") from None
+    return text
+
 
 Required = Annotated[str, Field(min_length=1)]
+Email = Annotated[str, AfterValidator(has_at)]
+# A password is kept and checked exactly as typed: never trimmed. Text that is not trimmed is
+# not looked at by pydantic either, so it is checked here before anything hashes it.
+Secret = Annotated[str, StringConstraints(strip_whitespace=False), AfterValidator(writable_as_utf8)]
+NewPassword = Annotated[Secret, Field(min_length=8, max_length=1024)]
 Score = Annotated[int, Field(strict=True, ge=1, le=5)]
 Number = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 Affects = Literal["health", "safety", "fundamental_rights"]
@@ -26,6 +47,28 @@ Articles = Annotated[
 
 class Body(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class NewAccount(Body):
+    email: Email
+    name: Required
+    admin: StrictBool
+
+
+class SignIn(Body):
+    email: str
+    password: Secret  # no length rule: a wrong password of any length is a failed sign-in
+
+
+class Setup(Body):
+    email: str
+    setup_code: str
+    password: NewPassword
+
+
+class PasswordChange(Body):
+    current_password: Secret
+    new_password: NewPassword
 
 
 class NewSystem(Body):
@@ -120,7 +163,21 @@ class NewRun(Body):
     evidence: Required
 
 
-# --- Refusal bodies ----------------------------------------------------------------------
+# --- Refusals ----------------------------------------------------------------------------
+
+class Refused(Exception):
+    def __init__(self, status, code, message, headers=None, **extra):
+        self.status, self.headers, self.body = status, headers, {"code": code, "message": message, **extra}
+
+
+def not_found(what):
+    return Refused(404, "not_found", f"Unknown {what}.")
+
+
+def refusals(*statuses, conflict=None):
+    """What /docs shows for a route: each status it can refuse with, and the body then sent."""
+    return {status: {"model": conflict if conflict and status == 409 else Problem} for status in statuses}
+
 
 class Problem(BaseModel):
     code: str

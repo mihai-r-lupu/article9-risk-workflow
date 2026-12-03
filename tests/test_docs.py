@@ -6,7 +6,8 @@ tests here make each route refuse in each of its everyday ways, so that scan has
 
 import pytest
 
-from helpers import SPEC, WRITES, Draft, client, refused, tomorrow
+from helpers import (PASSWORD, SPEC, WRITES, Draft, account, account_id, bearer, client,
+                     create_account, refused, send, set_up, sign_in, tomorrow)
 
 NOWHERE = Draft(999999, 999999, 999999, 999999, 999999)
 CHANGES = {
@@ -21,13 +22,13 @@ CHANGES = {
 }
 
 
-def changing_operations():
-    return {(method.upper(), path): operation for path, operations in SPEC["paths"].items()
-            for method, operation in operations.items() if method != "get"}
+def operations():
+    return {(method.upper(), path): operation for path, found in SPEC["paths"].items()
+            for method, operation in found.items()}
 
 
 @pytest.mark.parametrize("change", CHANGES)
-def test_a_change_without_a_name_is_a_published_401(change):
+def test_a_change_without_a_token_is_a_published_401(change):
     """Red if the 401 is not listed, or a missing header becomes a 422."""
     method, url, body = CHANGES[change](NOWHERE)
 
@@ -48,11 +49,20 @@ def test_an_incomplete_new_system_is_a_published_422():
     refused(422, "invalid_input", "POST", "/systems", "alice", {})
 
 
-@pytest.mark.parametrize("change", [name for name in CHANGES if CHANGES[name](NOWHERE)[2] is not None])
+WITH_A_BODY = {
+    **{name: change(NOWHERE)[:2] for name, change in CHANGES.items() if change(NOWHERE)[2] is not None},
+    "sign-in": ("POST", "/sign-in"),
+    "setup": ("POST", "/accounts/setup"),
+    "change-password": ("POST", "/me/password"),
+    "create-account": ("POST", "/accounts"),
+}
+
+
+@pytest.mark.parametrize("change", WITH_A_BODY)
 def test_an_unreadable_body_is_a_published_400(change):
     """Red if the 400 is not listed for a route that takes a body."""
-    method, url, _ = CHANGES[change](NOWHERE)
-    headers = {"X-Actor": "alice", "Content-Type": "application/json"}
+    method, url = WITH_A_BODY[change]
+    headers = {**bearer(account()["token"]), "Content-Type": "application/json"}
 
     response = client.request(method, url, content=b'{"reason": "\xff"}', headers=headers)
 
@@ -62,8 +72,43 @@ def test_an_unreadable_body_is_a_published_400(change):
 @pytest.mark.parametrize("url", ["/versions/{}", "/systems/{}/events", "/systems/{}/history/verify"])
 def test_reading_something_unknown_is_a_published_404_or_422(url):
     """Red if either status is not listed for the route."""
-    refused(404, "not_found", "GET", url.format(999999))
-    refused(422, "invalid_input", "GET", url.format("x"))
+    refused(404, "not_found", "GET", url.format(999999), "reader")
+    refused(422, "invalid_input", "GET", url.format("x"), "reader")
+
+
+@pytest.mark.parametrize("method, url, body", [
+    ("POST", "/sign-in", {}),
+    ("POST", "/accounts/setup", {}),
+    ("POST", "/me/password", {}),
+    ("POST", "/accounts", {}),
+    ("POST", "/accounts/x/setup-code", None),
+    ("POST", "/accounts/x/disable", None),
+], ids=["sign-in", "setup", "change-password", "create-account", "setup-code", "disable"])
+def test_an_unusable_account_request_is_a_published_422(method, url, body):
+    """Red if the 422 is not listed for the route."""
+    refused(422, "invalid_input", method, url, "admin" if account() else None, body)
+
+
+def test_the_account_refusals_are_published():
+    """Red if a status one of the account routes answers is not listed: each is made to happen once."""
+    waiting = create_account("waiting") if account("admin") else None
+    done = account("done")["id"]
+
+    refused(401, "sign_in_failed", "POST", "/sign-in", None, {"email": "nobody@example.com", "password": "x"})
+    assert sign_in("done@example.com").status_code == 200
+    assert set_up(waiting["email"], "wrong").json()["code"] == "setup_failed"
+    refused(403, "admin_only", "POST", "/accounts", "done", {"email": "a@example.com", "name": "a", "admin": False})
+    refused(403, "admin_only", "POST", f"/accounts/{done}/setup-code", "done")
+    refused(403, "admin_only", "POST", f"/accounts/{done}/disable", "done")
+    refused(409, "email_taken", "POST", "/accounts", "admin",
+            {"email": "done@example.com", "name": "a", "admin": False})
+    refused(404, "not_found", "POST", "/accounts/999999/setup-code", "admin")
+    refused(404, "not_found", "POST", "/accounts/999999/disable", "admin")
+    refused(409, "password_already_set", "POST", f"/accounts/{done}/setup-code", "admin")
+    refused(409, "own_account", "POST", f"/accounts/{account_id('admin')}/disable", "admin")
+    refused(403, "wrong_password", "POST", "/me/password", "done",
+            {"current_password": "not it", "new_password": PASSWORD})
+    assert send("POST", "/sign-out", "done").status_code == 204
 
 
 def keys_of(schema):
@@ -77,9 +122,18 @@ def test_fastapis_detail_shape_is_nowhere_in_the_docs():
     assert "detail" not in keys_of(SPEC)
 
 
-def test_every_changing_operation_requires_x_actor():
-    """Red if the header gets a default again."""
-    found = {operation: [(p["in"], p["required"]) for p in body.get("parameters", []) if p["name"] == "X-Actor"]
-             for operation, body in changing_operations().items()}
+def test_every_operation_but_the_two_open_ones_shows_the_bearer_scheme():
+    """Red if /docs shows no scheme, or shows one for sign-in or setup."""
+    assert SPEC["components"]["securitySchemes"] == {"HTTPBearer": {"type": "http", "scheme": "bearer"}}
+    shown = {operation: body.get("security", []) for operation, body in operations().items()}
 
-    assert found == {operation: [("header", True)] for operation in changing_operations()}
+    assert shown == {
+        operation: [] if operation in {("POST", "/sign-in"), ("POST", "/accounts/setup")} else [{"HTTPBearer": []}]
+        for operation in shown
+    }
+
+
+def test_no_operation_asks_for_a_name_in_a_header():
+    """Red if the X-Actor header comes back."""
+    assert [p["name"] for body in operations().values() for p in body.get("parameters", [])
+            if p["in"] == "header"] == []

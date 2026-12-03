@@ -4,20 +4,20 @@ import psycopg
 import pytest
 
 from app.content import TEXT_FIELDS
-from helpers import (WRITES, add_run, add_test, approve, approved_system, call, complete_draft, events,
-                     new_system, read, reopen, run_all_tests, send_back, set_aside, submit, verify)
+from helpers import (WRITES, account_id, add_run, add_test, approve, approved_system, call, complete_draft,
+                     events, new_system, read, reopen, run_all_tests, send_back, set_aside, submit, verify)
 
 
 # --- Check 9 -----------------------------------------------------------------------------
 
 def test_every_system_is_listed_with_its_versions_and_their_states():
     """Red if a system or a version is left out, mixed into another system, or out of order."""
-    assert call("GET", "/systems") == []
+    assert call("GET", "/systems", "reader") == []
     first = approved_system()
     other, other_version = new_system()
     second = reopen(first.system, reason="incident")["id"]
 
-    assert call("GET", "/systems") == [
+    assert call("GET", "/systems", "reader") == [
         {"id": first.system, "name": "CV ranking", "versions": [
             {"id": first.version, "number": 1, "state": "approved", "reason": "initial"},
             {"id": second, "number": 2, "state": "draft", "reason": "incident"},
@@ -41,14 +41,16 @@ def test_the_latest_send_back_shows_while_the_version_is_a_draft():
     submit(draft.version)
     send_back(draft.version, "bob")
     first = read(draft.version)["changes_requested"]
-    assert (first["by"], first["reason"]) == ("bob", "Explain the rationale.")
+    assert (first["by"], first["by_name"], first["reason"]) == (
+        account_id("bob"), "bob", "Explain the rationale.")
     assert first["at"] == events(draft.system)[-1]["at"]
 
     submit(draft.version)
     assert read(draft.version)["changes_requested"] is None
     call("POST", f"/versions/{draft.version}/request-changes", "carol", {"reason": "Add a measure."})
     latest = read(draft.version)["changes_requested"]
-    assert (latest["by"], latest["reason"]) == ("carol", "Add a measure.")
+    assert (latest["by"], latest["by_name"], latest["reason"]) == (
+        account_id("carol"), "carol", "Add a measure.")
 
     submit(draft.version)
     approve(draft.version)

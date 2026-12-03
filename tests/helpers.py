@@ -1,19 +1,32 @@
-"""What a risk team does, spelled as HTTP requests."""
+"""What a risk team does, spelled as HTTP requests.
 
+A test says who is asking by a name. `account` makes the account of that name the first time:
+the first-admin command, an admin creating it, the setup code, a password and a real sign-in.
+"""
+
+import contextlib
+import hashlib
+import io
+import json
 import re
+from collections import namedtuple
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from itertools import count
 
+import argon2
 import psycopg
 from fastapi.testclient import TestClient
 from psycopg.rows import dict_row
 
-from app import history
+from app import first_admin, history
 from app.main import app
 
 client = TestClient(app)
 SPEC = app.openapi()
+PASSWORD = "a passphrase only the tests use"
+ACCOUNTS = {}  # name -> {"id", "email", "token"}, emptied for each test
+SECRETS = {"passwords": set(), "issued": set()}  # sent and handed out during the test
 
 
 # --- Every response the suite receives is held against what /docs publishes ----------------
@@ -65,11 +78,141 @@ def signed_off_verifies(response):
     """A scan of the whole run: red if the history check faults an approval the service made."""
     if response.request.url.path.endswith("/approve") and response.status_code == 200:
         response.read()
-        answer = client.get(f"/systems/{response.json()['system_id']}/history/verify").json()
+        approver = {"Authorization": response.request.headers["Authorization"]}
+        answer = client.get(f"/systems/{response.json()['system_id']}/history/verify", headers=approver).json()
         assert answer.get("ok") is True, f"after an approval by the service, the history check says {answer}"
 
 
-client.event_hooks = {"response": [published, signed_off_verifies]}
+# --- No answer carries a secret, except the one that hands it out -------------------------
+
+def keeps_secrets(response):
+    """A scan of the whole run: no password, no hash, and a token or code only where it is issued."""
+    response.read()
+    request, text = response.request, response.text
+    try:
+        sent = json.loads(request.read())
+        SECRETS["passwords"].update(
+            value for key, value in sent.items()
+            if key in ("password", "current_password", "new_password") and len(value) >= 12)
+    except (ValueError, AttributeError, TypeError):
+        pass  # no body, or one that is not an object of texts
+    handed_out = None
+    if request.method == "POST" and response.is_success and response.content:
+        body = response.json()
+        handed_out = body.get("token") or body.get("setup_code")
+    where = f"{request.method} {request.url.path} answered {response.status_code}"
+    assert "$argon2" not in text, f"{where} with a password hash"
+    assert not any(password in text for password in SECRETS["passwords"]), f"{where} with a password"
+    for secret in SECRETS["issued"] | ({handed_out} - {None}):
+        assert hashlib.sha256(secret.encode()).hexdigest() not in text, f"{where} with a stored digest"
+        assert secret == handed_out or secret not in text, f"{where} with a token or code it did not issue"
+    if handed_out:
+        SECRETS["issued"].add(handed_out)
+
+
+client.event_hooks = {"response": [published, signed_off_verifies, keeps_secrets]}
+
+
+def client_at(address):
+    """A second client whose connection comes from another address."""
+    other = TestClient(app, client=(address, 50000))
+    other.event_hooks = client.event_hooks
+    return other
+
+
+# --- Accounts ----------------------------------------------------------------------------
+
+def forget():
+    ACCOUNTS.clear()
+    for kept in SECRETS.values():
+        kept.clear()
+
+
+def command(*arguments):
+    """Run the first-admin command in this process: its exit code and what it printed."""
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        code = first_admin.main(list(arguments))
+    return code, said.getvalue()
+
+
+def code_in(output):
+    return output.split()[-1]
+
+
+def bearer(token):
+    return {"Authorization": f"Bearer {token}"}
+
+
+def sign_in(email, password=PASSWORD, via=client, headers=None):
+    return via.post("/sign-in", json={"email": email, "password": password}, headers=headers or {})
+
+
+def token_of(email, password=PASSWORD):
+    response = sign_in(email, password)
+    assert response.status_code == 200, f"sign-in of {email}: {response.status_code} {response.text}"
+    return response.json()["token"]
+
+
+def set_up(email, code, password=PASSWORD):
+    return client.post("/accounts/setup", json={"email": email, "setup_code": code, "password": password})
+
+
+def ready(email, code, account_id=None):
+    """Choose the password with the setup code, and sign in."""
+    response = set_up(email, code)
+    assert response.status_code == 204, f"setup of {email}: {response.status_code} {response.text}"
+    token = token_of(email)
+    account_id = account_id or client.get("/me", headers=bearer(token)).json()["id"]
+    return {"id": account_id, "email": email, "token": token}
+
+
+def create_account(name, email=None, admin=False):
+    """As the admin: a new account with no password yet. The answer holds its setup code."""
+    body = {"email": email or f"{name}@example.com", "name": name, "admin": admin}
+    return call("POST", "/accounts", "admin", body)
+
+
+def account(name="alice"):
+    """The account the tests call by this name, made and signed in on first use."""
+    if not ACCOUNTS:
+        said = command("--company", "Acme", "--email", "admin@example.com", "--name", "admin")[1]
+        ACCOUNTS["admin"] = ready("admin@example.com", code_in(said))
+    if name not in ACCOUNTS:
+        created = create_account(name)
+        ACCOUNTS[name] = ready(created["email"], created["setup_code"], created["id"])
+    return ACCOUNTS[name]
+
+
+def account_id(name):
+    return account(name)["id"]
+
+
+def named(key, name, admin=False):
+    """An account the tests call `key` whose name is `name`, so that two can share a name."""
+    account("admin")
+    created = create_account(name, f"{key}@example.com", admin)
+    ACCOUNTS[key] = ready(created["email"], created["setup_code"], created["id"])
+    return ACCOUNTS[key]
+
+
+def counted_checks(monkeypatch):
+    """The list grows by the stored hash each time a password is checked against one."""
+    checked, real = [], argon2.PasswordHasher.verify
+
+    def counted(self, stored, password):
+        checked.append(stored)
+        return real(self, stored, password)
+
+    monkeypatch.setattr(argon2.PasswordHasher, "verify", counted)
+    return checked
+
+
+def rows(database, query, *params):
+    with psycopg.connect(database) as connection:
+        return connection.execute(query, params).fetchall()
+
+
 
 NOTES = {
     "misuse_note": "Recruiters may treat the ranking as a decision.",
@@ -108,9 +251,9 @@ def tomorrow() -> str:
 
 # --- Requests ----------------------------------------------------------------------------
 
-def send(method, url, actor=None, body=None, **options):
-    headers = {} if actor is None else {"X-Actor": actor.encode()}
-    return client.request(method, url, json=body, headers=headers, **options)
+def send(method, url, actor=None, body=None, headers=None, via=client, **options):
+    signed = {} if actor is None else bearer(account(actor)["token"])
+    return via.request(method, url, json=body, headers={**signed, **(headers or {})}, **options)
 
 
 def call(method, url, actor=None, body=None):
@@ -203,7 +346,7 @@ def complete_draft(actor="alice", measure=True, test=True) -> Draft:
 
 
 def read(version):
-    return call("GET", f"/versions/{version}")
+    return call("GET", f"/versions/{version}", "alice")  # reading is not work on a version
 
 
 def record(version, kind, record_id):
@@ -281,11 +424,11 @@ def two_approved_versions():
 
 
 def verify(system):
-    return call("GET", f"/systems/{system}/history/verify")
+    return call("GET", f"/systems/{system}/history/verify", "alice")
 
 
 def events(system):
-    return call("GET", f"/systems/{system}/events")
+    return call("GET", f"/systems/{system}/events", "alice")
 
 
 # --- What someone who can write to the database does ---------------------------------------
@@ -296,13 +439,17 @@ def sql(database, statement, *params):
         assert connection.execute(statement, params).rowcount == 1, statement
 
 
+Who = namedtuple("Who", "id name")  # what the history takes from an account
+
+
 def forge(database, version_id, action, data, system_id=None, actor="mallory"):
     """Append an event the way the service would chain it, with the event triggers left on."""
+    who = Who(account_id(actor), actor)
     with psycopg.connect(database, row_factory=dict_row) as connection:
         cursor = connection.cursor()
         version = cursor.execute("SELECT * FROM versions WHERE id = %s", [version_id]).fetchone()
         version["system_id"] = system_id or version["system_id"]
-        history.record(cursor, version, actor, action, data)
+        history.record(cursor, version, who, action, data)
         return cursor.execute("SELECT max(id) AS id FROM events").fetchone()["id"]
 
 

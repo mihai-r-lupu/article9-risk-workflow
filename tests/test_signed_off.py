@@ -15,9 +15,9 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from app import content, db, history
-from helpers import (NOTES, accepted, add_measure, add_risk, add_run, add_test, approve, broken, call,
-                     complete_draft, events, forge, impossible, new_system, read, reopen, run_all_tests,
-                     send, sql, submit, verify)
+from helpers import (NOTES, Who, accepted, account_id, add_measure, add_risk, add_run, add_test, approve,
+                     broken, call, complete_draft, events, forge, impossible, new_system, read, reopen,
+                     run_all_tests, send, sql, submit, verify)
 
 NOON = datetime(2026, 3, 10, 12, 0, tzinfo=timezone.utc)
 WORKED = "Version 1 was approved by someone who worked on it."
@@ -45,6 +45,10 @@ def with_set_aside():
 
 
 def approve_by_sql(database, version_id, actor="bob", left_out=None, event_data=None, **changes):
+    """`actor` and an `approved_by` in `changes` are names; the rows and the event get account ids."""
+    approver = Who(account_id(actor), actor)
+    if changes.get("approved_by"):
+        changes["approved_by"] = account_id(changes["approved_by"])
     with psycopg.connect(database, row_factory=dict_row) as connection:
         cursor = connection.cursor()
         version = cursor.execute("SELECT * FROM versions WHERE id = %s", [version_id]).fetchone()
@@ -53,7 +57,7 @@ def approve_by_sql(database, version_id, actor="bob", left_out=None, event_data=
             "overall_residual_judgement": "Acceptable.",
             "overall_residual_acceptable": True,
             "next_review_date": date.today() + timedelta(days=30),
-            "approved_by": actor,
+            "approved_by": approver.id,
             "approved_at": datetime.now(timezone.utc),
             "approved_fingerprint": content.fingerprint(version, current),
             "accepted_set_aside": [{"kind": item["kind"], "id": item["id"], "reason": "r"}
@@ -63,7 +67,8 @@ def approve_by_sql(database, version_id, actor="bob", left_out=None, event_data=
         fields["accepted_set_aside"] = Jsonb(fields["accepted_set_aside"])
         row = db.update(cursor, "versions", version_id, state="approved", **fields)
         data = {name: row[name] for name in history.APPROVAL_FIELDS if name != left_out}
-        history.record(cursor, version, actor, "version_approved", data if event_data is None else event_data)
+        history.record(cursor, version, approver, "version_approved",
+                       data if event_data is None else event_data)
         return cursor.execute("SELECT max(id) AS id FROM events").fetchone()["id"]
 
 
@@ -71,8 +76,8 @@ def raw_event(database, version_id, action, written):
     """Append an event whose data is this text, which the service itself could not write."""
     with psycopg.connect(database) as connection:
         connection.execute(
-            "INSERT INTO events (system_id, version_id, actor, action, data, at, previous_hash, hash) "
-            "SELECT system_id, version_id, 'mallory', %s, %s::json, now(), hash, 'x' FROM events "
+            "INSERT INTO events (system_id, version_id, actor, actor_name, action, data, at, previous_hash, hash) "
+            "SELECT system_id, version_id, actor, actor_name, %s, %s::json, now(), hash, 'x' FROM events "
             "WHERE version_id = %s ORDER BY id DESC LIMIT 1", [action, written, version_id])
         return connection.execute("SELECT max(id) FROM events").fetchone()[0]
 
@@ -90,16 +95,15 @@ def test_a_forged_approval_that_follows_every_rule_passes(database, setup):
 
 @pytest.mark.parametrize("changes, problem", [
     ({"actor": "alice"}, WORKED),
-    ({"actor": "  ALICE "}, WORKED),
     ({"overall_residual_acceptable": False}, NOT_JUDGED),
     ({"overall_residual_judgement": "   "}, NOT_JUDGED),
     ({"approved_at": NOON, "next_review_date": NOON.date()}, NO_DATE),
     ({"approved_by": None}, NOT_THE_ACTOR),
     ({"actor": "alice", "approved_by": "bob"}, NOT_THE_ACTOR),
-], ids=["author", "author-in-other-case", "not-acceptable", "empty-judgement", "review-same-day",
-        "no-approver", "author-behind-another-name"])
+], ids=["author", "not-acceptable", "empty-judgement", "review-same-day",
+        "no-approver", "author-behind-another-approver"])
 def test_a_forged_approval_that_breaks_a_rule_is_reported(database, changes, problem):
-    """Red if verify skips that rule, compares names as typed, or trusts approved_by."""
+    """Red if verify skips that rule, or trusts approved_by."""
     draft = in_review()
     approve_by_sql(database, draft.version, **changes)
 
@@ -137,7 +141,7 @@ def test_the_opener_cannot_be_hidden_by_rewriting_who_opened_the_version(databas
     add_measure(risk)
     add_run(add_test(risk))
     submit(version)
-    sql(database, "UPDATE versions SET opened_by = 'nobody' WHERE id = %s", version)
+    sql(database, "UPDATE versions SET opened_by = %s WHERE id = %s", account_id("nobody"), version)
     approve_by_sql(database, version, actor="olga")
 
     assert verify(system) == broken(WORKED)
@@ -174,10 +178,11 @@ def test_an_approval_late_in_the_utc_day_passes_over_a_connection_ahead_of_utc(d
 # --- Check 3: odd values are faults, never crashes ---------------------------------------
 
 def version_without_events(database, system_id, number):
+    mallory = account_id("mallory")
     with psycopg.connect(database) as connection:
         return connection.execute(
             "INSERT INTO versions (system_id, number, reason, intended_purpose, opened_by) "
-            "VALUES (%s, %s, 'incident', 'x', 'mallory') RETURNING id", [system_id, number]).fetchone()[0]
+            "VALUES (%s, %s, 'incident', 'x', %s) RETURNING id", [system_id, number, mallory]).fetchone()[0]
 
 
 @pytest.mark.parametrize("data", [{}, "x"], ids=["no-number", "not-an-object"])
@@ -244,7 +249,7 @@ def test_an_odd_stored_approval_value_fails_its_rule(database, changes, problem)
     assert verify(draft.system) == broken(problem)
 
 
-@pytest.mark.parametrize("written", ["[]", '{"intended_purpose": 5}'], ids=["not-an-object", "not-a-name"])
+@pytest.mark.parametrize("written", ["[]", '{"intended_purpose": "5"}'], ids=["not-an-object", "not-an-id"])
 def test_an_altered_record_of_who_wrote_the_text_rules_nobody_out(database, written):
     """Red if the approver rule crashes on it or lets it hide an author."""
     draft = in_review()
@@ -274,7 +279,7 @@ def test_a_draft_with_an_odd_send_back_event_can_still_be_read(database, written
     sql(database, "UPDATE versions SET state = 'draft' WHERE id = %s", draft.version)
     raw_event(database, draft.version, "changes_requested", written)
 
-    response = send("GET", f"/versions/{draft.version}")
+    response = send("GET", f"/versions/{draft.version}", "reader")
 
     assert response.status_code == 200, response.text
     assert response.json()["changes_requested"]["reason"] is None

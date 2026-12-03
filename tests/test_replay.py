@@ -5,8 +5,8 @@ import pytest
 from psycopg.rows import dict_row
 
 from app import content, history
-from helpers import (approve, approved_system, broken, call, complete_draft, forge, impossible, new_system,
-                     reopen, run_all_tests, send_back, sql, submit, two_approved_versions, verify)
+from helpers import (account_id, approve, approved_system, broken, call, complete_draft, forge, impossible,
+                     new_system, reopen, run_all_tests, send_back, sql, submit, two_approved_versions, verify)
 
 
 # --- Check 1: the states the rows claim --------------------------------------------------
@@ -41,7 +41,7 @@ def test_a_version_row_without_events_is_reported(database):
     """Red if verify stops looking for rows the history never opened."""
     draft = approved_system()
     sql(database, "INSERT INTO versions (system_id, number, reason, intended_purpose, opened_by) "
-                  "VALUES (%s, 2, 'incident', 'x', 'mallory')", draft.system)
+                  "VALUES (%s, 2, 'incident', 'x', %s)", draft.system, account_id("mallory"))
 
     assert verify(draft.system) == broken("Version 2 has no history.")
 
@@ -111,7 +111,7 @@ def test_a_history_with_send_backs_and_two_approvals_verifies():
     answer = verify(draft.system)
 
     assert answer["ok"] is True, answer
-    assert call("GET", f"/versions/{third}")["state"] == "draft"
+    assert call("GET", f"/versions/{third}", "reader")["state"] == "draft"
 
 
 # --- Check 5: what no request can send but SQL can ---------------------------------------
@@ -144,11 +144,13 @@ def test_the_database_refuses_a_number_or_time_that_is_not_finite(database, tabl
 def test_the_database_refuses_an_event_without_a_finite_time(database, value):
     """Red if the CHECK on events.at is dropped. Events cannot be updated, so one is inserted."""
     draft = approved_system()
+    mallory = account_id("mallory")
 
     with psycopg.connect(database) as connection:
         with pytest.raises(psycopg.errors.CheckViolation) as refusal:
             connection.execute(
-                "INSERT INTO events (system_id, version_id, actor, action, data, at, previous_hash, hash) "
-                f"VALUES (%s, %s, 'mallory', 'x', '{{}}', '{value}', 'x', 'x')", [draft.system, draft.version])
+                "INSERT INTO events (system_id, version_id, actor, actor_name, action, data, at, previous_hash, hash) "
+                f"VALUES (%s, %s, %s, 'mallory', 'x', '{{}}', '{value}', 'x', 'x')",
+                [draft.system, draft.version, mallory])
 
     assert refusal.value.diag.constraint_name == "events_at_check"
