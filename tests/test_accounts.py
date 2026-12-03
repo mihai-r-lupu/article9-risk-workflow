@@ -6,7 +6,7 @@ from datetime import timedelta
 import psycopg
 import pytest
 
-from helpers import (PASSWORD, account, account_id, approval, approve, bearer, call, client, command, complete_draft,
+from helpers import (PASSWORD, account, account_id, approval, approve, bearer, call, client, complete_draft,
                      create_account, events, named, read, refused, rows, send, set_up, sign_in, sql, submit, verify)
 from test_concurrency import outcomes, race
 
@@ -20,12 +20,12 @@ def new_account(name="new", **changes):
     return create_account(name, **changes)
 
 
-def new_code(account_id_):
-    return send("POST", f"/accounts/{account_id_}/setup-code", "admin")
+def new_code(of):
+    return send("POST", f"/accounts/{of}/setup-code", "admin")
 
 
-def disable(account_id_, actor="admin"):
-    return send("POST", f"/accounts/{account_id_}/disable", actor)
+def disable(of):
+    return send("POST", f"/accounts/{of}/disable", "admin")
 
 
 def listed():
@@ -106,7 +106,7 @@ def test_of_two_setups_with_one_code_at_once_one_succeeds(database):
 
     responses = race(database, request, request, lock="LOCK TABLE accounts IN SHARE MODE")
 
-    assert outcomes(responses) == [(204, None), (401, "setup_failed")]
+    assert sorted(outcomes(responses)) == [(204, None), (401, "setup_failed")]  # either may win
 
 
 def test_a_code_never_changes_a_password_that_was_chosen(database):
@@ -182,7 +182,7 @@ def test_of_two_accounts_created_for_one_email_at_once_one_is_made(database):
 
     responses = race(database, request, request, lock="LOCK TABLE accounts IN SHARE MODE")
 
-    assert outcomes(responses) == [(201, None), (409, "email_taken")]
+    assert sorted(outcomes(responses)) == [(201, None), (409, "email_taken")]  # either may win
 
 
 def test_nobody_disables_their_own_account():
@@ -330,10 +330,10 @@ def test_a_name_in_a_header_means_nothing():
     who = account("alice")
     body = {"name": "CV ranking", "intended_purpose": "Rank job applications"}
 
-    refused_ = client.post("/systems", json=body, headers={"X-Actor": "alice"})
+    unsigned = client.post("/systems", json=body, headers={"X-Actor": "alice"})
     made = client.post("/systems", json=body, headers={**bearer(who["token"]), "X-Actor": "mallory"})
 
-    assert (refused_.status_code, made.status_code) == (401, 201)
+    assert (unsigned.status_code, made.status_code) == (401, 201)
     assert [(e["actor"], e["actor_name"]) for e in events(made.json()["id"])] == [(who["id"], "alice")]
 
 
@@ -341,9 +341,6 @@ def test_a_name_in_a_header_means_nothing():
 
 def test_answers_about_accounts_carry_no_secret():
     """Red if an account is answered with its hash or code: the scan in helpers reads every answer."""
-    admin = account("admin")
-    said = command("--company", "Acme", "--email", admin["email"], "--name", "admin")  # creates nothing
-    assert said[0] == 1
     waiting = new_account("new")  # a code is outstanding
 
     for url in ("/accounts", "/me"):

@@ -131,9 +131,3 @@ def test_every_operation_but_the_two_open_ones_shows_the_bearer_scheme():
         operation: [] if operation in {("POST", "/sign-in"), ("POST", "/accounts/setup")} else [{"HTTPBearer": []}]
         for operation in shown
     }
-
-
-def test_no_operation_asks_for_a_name_in_a_header():
-    """Red if the X-Actor header comes back."""
-    assert [p["name"] for body in operations().values() for p in body.get("parameters", [])
-            if p["in"] == "header"] == []

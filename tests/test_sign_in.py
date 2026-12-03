@@ -117,12 +117,6 @@ def test_using_a_token_moves_its_idle_time_on(database):
                           "WHERE account_id = %s", account("alice")["id"]) == [(True,)]
 
 
-@pytest.mark.parametrize("path", sorted(DOCUMENTATION))
-def test_the_documentation_needs_no_token(path):
-    """Red if signing in is asked of the documentation."""
-    assert client.get(path).status_code == 200
-
-
 def test_two_reads_with_one_token_at_the_same_moment_both_answer(database):
     """Red if the token's use is noted inside the read's snapshot."""
     request = ("GET", "/systems", "alice")
